@@ -1,3 +1,15 @@
+## Unreleased (novusinc fork)
+
+* OPFS: `openWrite` streams into a `FileSystemWritableFileStream` (`addStream` holds its
+  source back), where the whole file was kept in memory until close
+* OPFS: `openRead`, whole or a range, reads the file in pieces, where the whole file was read
+  first
+* OPFS: renaming a file moves it over the target in one step (`FileSystemFileHandle.move`),
+  where the target was removed and the content copied through memory; without `move` the
+  browser copies it and the target is replaced only once whole
+* OPFS: `copy` and append no longer read the file into memory, and a failed `writeAsBytes` no
+  longer commits part of its content
+
 ## 2.8.0
 
 * web: `fileSystemWeb` stores files in 256 KiB pages (one record per file before), as do

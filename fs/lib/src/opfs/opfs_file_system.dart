@@ -9,7 +9,6 @@ import 'package:fs_shim/fs.dart' as fs;
 import 'package:fs_shim/src/common/bytes_utils.dart';
 import 'package:fs_shim/src/common/fs_mixin.dart';
 import 'package:fs_shim/src/common/import.dart';
-import 'package:fs_shim/src/common/memory_sink.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
@@ -364,18 +363,21 @@ class FileSystemOpfsImpl extends Object
           throw opfsNotEmptyException(path, 'Rename failed');
         }
         await newParent.removeEntry(newName).toDart;
-      } else {
-        await newParent.removeEntry(newName).toDart;
       }
+      // A file in the way stays until the one renamed takes its place.
     }
 
     if (actual == fs.FileSystemEntityType.file) {
       final src = await parent.getFileHandle(name).toDart;
-      final dst = await newParent
-          .getFileHandle(newName, OpfsGetFileOptions(create: true))
-          .toDart;
-      await opfsWriteFileHandle(dst, await opfsReadFileHandle(src));
-      await parent.removeEntry(name).toDart;
+      if (opfsCanMove(src)) {
+        await src.move(newParent, newName).toDart;
+      } else {
+        final dst = await newParent
+            .getFileHandle(newName, OpfsGetFileOptions(create: true))
+            .toDart;
+        await opfsCopyFileHandle(src, dst);
+        await parent.removeEntry(name).toDart;
+      }
     } else {
       final src = await parent.getDirectoryHandle(name).toDart;
       final dst = await newParent
@@ -407,7 +409,7 @@ class FileSystemOpfsImpl extends Object
         final dstChild = await dst
             .getFileHandle(childName, OpfsGetFileOptions(create: true))
             .toDart;
-        await opfsWriteFileHandle(dstChild, await opfsReadFileHandle(srcChild));
+        await opfsCopyFileHandle(srcChild, dstChild);
       }
     }
   }
@@ -447,11 +449,12 @@ class FileSystemOpfsImpl extends Object
     final dst = await newParent
         .getFileHandle(newName, OpfsGetFileOptions(create: true))
         .toDart;
-    await opfsWriteFileHandle(dst, await opfsReadFileHandle(src));
+    await opfsCopyFileHandle(src, dst);
   }
 
-  /// Read all the bytes of an existing file.
-  Future<Uint8List> readFileBytes(String path) async {
+  /// The handle of the existing file at [path], or the exception io would throw.
+  @protected
+  Future<OpfsFileHandle> existingFileHandle(String path) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsIsADirectoryException(path, 'Read failed');
@@ -469,16 +472,12 @@ class FileSystemOpfsImpl extends Object
     if (actual == null) {
       throw opfsNotFoundException(path, 'Read failed');
     }
-    final handle = await parent.getFileHandle(name).toDart;
-    return opfsReadFileHandle(handle);
+    return parent.getFileHandle(name).toDart;
   }
 
-  /// Write [bytes] to [path] following [mode] (write truncates, append adds).
-  Future<void> writeFileBytes(
-    String path,
-    Uint8List bytes, {
-    fs.FileMode mode = fs.FileMode.write,
-  }) async {
+  /// The file at [path] to write to, created when there is none.
+  @protected
+  Future<OpfsWriteTarget> fileHandleForWrite(String path) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsIsADirectoryException(path, 'Write failed');
@@ -496,36 +495,60 @@ class FileSystemOpfsImpl extends Object
     final handle = await parent
         .getFileHandle(name, OpfsGetFileOptions(create: true))
         .toDart;
-
-    var content = bytes;
-    if (mode == fs.FileMode.append) {
-      final existing = await opfsReadFileHandle(handle);
-      if (existing.isNotEmpty) {
-        content = bytesListToBytes([existing, bytes]);
-      }
-    }
-    await opfsWriteFileHandle(handle, content);
+    return OpfsWriteTarget(
+      handle,
+      removeIfEmpty: actual == null
+          ? () async {
+              if ((await handle.getFile().toDart).size == 0) {
+                await parent.removeEntry(name).toDart;
+              }
+            }
+          : null,
+    );
   }
 
-  Stream<Uint8List> openRead(fs.File file, int? start, int? end) {
-    final controller = StreamController<Uint8List>(sync: true);
-    Future<void>(() async {
-      try {
-        var bytes = await readFileBytes(file.path);
-        if (start != null || end != null) {
-          final range = fileReadRange(start, end, bytes.length);
-          bytes = bytes.sublist(range.start, range.end);
+  /// Read all the bytes of an existing file.
+  Future<Uint8List> readFileBytes(String path) async =>
+      opfsReadFileHandle(await existingFileHandle(path));
+
+  /// Write [bytes] to [path] following [mode] (write truncates, append adds).
+  Future<void> writeFileBytes(
+    String path,
+    Uint8List bytes, {
+    fs.FileMode mode = fs.FileMode.write,
+  }) async {
+    final target = await fileHandleForWrite(path);
+    await opfsWriteFileHandle(
+      target.handle,
+      bytes,
+      append: mode == fs.FileMode.append,
+    );
+  }
+
+  /// The content of [file] from [start] to [end], read as it is listened to.
+  Stream<Uint8List> openRead(fs.File file, int? start, int? end) async* {
+    final handle = await existingFileHandle(file.path);
+    var blob = await handle.getFile().toDart;
+    if (start != null || end != null) {
+      final range = fileReadRange(start, end, blob.size);
+      blob = blob.slice(range.start, range.end);
+    }
+    final reader = blob.stream().getReader();
+    try {
+      while (true) {
+        final result = await reader.read().toDart;
+        if (result.done) {
+          break;
         }
-        if (bytes.isNotEmpty) {
-          controller.add(bytes);
+        final chunk = result.value!.toDart;
+        if (chunk.isNotEmpty) {
+          yield chunk;
         }
-        await controller.close();
-      } catch (e) {
-        controller.addError(e);
-        await controller.close();
       }
-    });
-    return controller.stream;
+    } finally {
+      // Let the browser go of the file; a failure to is of no interest.
+      await reader.cancel().toDart.then<void>((_) {}, onError: (_) {});
+    }
   }
 
   FileStreamSink openWrite(
@@ -577,19 +600,140 @@ class FileSystemOpfsImpl extends Object
   }
 }
 
-/// Write sink buffering in memory, flushed to OPFS on close.
+/// A file to write to, as [FileSystemOpfsImpl.fileHandleForWrite] gives it.
+class OpfsWriteTarget {
+  /// The target [handle]; [removeIfEmpty] when the file was created for it.
+  OpfsWriteTarget(this.handle, {this.removeIfEmpty});
+
+  /// The file's handle.
+  final OpfsFileHandle handle;
+
+  /// Removes the file if nothing has been written to it, for a write given up
+  /// on a file that did not exist before. Null for one that did.
+  final Future<void> Function()? removeIfEmpty;
+}
+
+/// Write sink streaming into the file through a `FileSystemWritableFileStream`:
+/// each chunk is written as it comes, to the browser's own swap file, and the
+/// content replaces the file on [close], never before. After [addError], or a
+/// write that fails, the file is left as it was (and removed if the sink created
+/// it).
+///
+/// [add] cannot wait: [addStream] holds its source back while more than
+/// [maxPendingBytes] is waiting to be written, and [flush] waits for all of it.
 @visibleForTesting
-/// OpfsWriteStreamSink representation.
-class OpfsWriteStreamSink extends MemorySink {
+class OpfsWriteStreamSink implements FileStreamSink {
   /// Write sink for [file] in [mode].
-  OpfsWriteStreamSink(this._fs, this._file, this._mode);
+  OpfsWriteStreamSink(this._fs, this._file, this._mode) {
+    // An error is reported by close() too, never as unhandled.
+    _done.future.ignore();
+    _written = _open()..ignore();
+  }
+
+  /// How much may wait to be written before [addStream] pauses its source.
+  static const maxPendingBytes = 1024 * 1024;
 
   final FileSystemOpfsImpl _fs;
   final fs.File _file;
   final fs.FileMode _mode;
 
-  @override
-  Future<void> onClose() async {
-    await _fs.writeFileBytes(_file.path, takeContent(), mode: _mode);
+  OpfsWriteTarget? _target;
+  OpfsWritableFileStream? _writable;
+
+  /// Completes once everything added so far is written, or with why it was not.
+  late Future<void> _written;
+  var _pendingBytes = 0;
+  (Object, StackTrace)? _addedError;
+  Future<void>? _closing;
+  final _done = Completer<void>();
+
+  Future<void> _open() async {
+    final target = _target = await _fs.fileHandleForWrite(_file.path);
+    _writable = await opfsOpenWritable(
+      target.handle,
+      append: _mode == fs.FileMode.append,
+    );
   }
+
+  /// Adds a copy of [data] (as io, the caller may reuse its buffer). Ignored
+  /// once the sink is closing.
+  @override
+  void add(List<int> data) {
+    if (_closing != null || data.isEmpty) {
+      return;
+    }
+    final bytes = Uint8List.fromList(data);
+    _pendingBytes += bytes.length;
+    _written = _written.then((_) async {
+      await _writable!.write(bytes.toJS).toDart;
+      _pendingBytes -= bytes.length;
+    })..ignore();
+  }
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) {
+    final added = Completer<void>();
+    late final StreamSubscription<List<int>> subscription;
+    subscription = stream.listen(
+      (data) {
+        add(data);
+        if (_pendingBytes > maxPendingBytes) {
+          subscription.pause();
+          _written.then<void>(
+            (_) => subscription.resume(),
+            onError: (Object error, StackTrace stackTrace) {
+              // Nothing more can be written: stop reading the source.
+              subscription.cancel();
+              added.completeError(error, stackTrace);
+            },
+          );
+        }
+      },
+      onError: added.completeError,
+      onDone: () => added.complete(_written),
+      cancelOnError: true,
+    );
+    return added.future;
+  }
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {
+    _addedError ??= (error, stackTrace ?? StackTrace.current);
+  }
+
+  @override
+  Future<void> flush() => _written;
+
+  @override
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    try {
+      await _written;
+      if (_addedError case (final error, final stackTrace)) {
+        Error.throwWithStackTrace(error, stackTrace);
+      }
+      await _writable!.close().toDart;
+      _done.complete();
+    } catch (error, stackTrace) {
+      await _giveUp();
+      _done.completeError(error, stackTrace);
+      rethrow;
+    }
+  }
+
+  Future<void> _giveUp() async {
+    final writable = _writable;
+    if (writable != null) {
+      await opfsAbortWritable(writable);
+    }
+    try {
+      await _target?.removeIfEmpty?.call();
+    } catch (_) {
+      // The error that gave the write up is the one to report.
+    }
+  }
+
+  @override
+  Future<void> get done => _done.future;
 }

@@ -3,10 +3,8 @@
 library;
 
 import 'dart:js_interop';
-import 'dart:typed_data';
 
 import 'package:fs_shim/fs.dart' as fs;
-import 'package:fs_shim/src/common/bytes_utils.dart';
 
 import 'opfs_file.dart';
 import 'opfs_file_stat.dart';
@@ -132,42 +130,26 @@ class FileSystemOpfsFileHandlesImpl extends FileSystemOpfsImpl {
       // Cannot create new files, only copy to another existing handle.
       throw _unsupported('copyFile to a path that is not a file handle');
     }
-    await opfsWriteFileHandle(dst, await opfsReadFileHandle(src));
+    await opfsCopyFileHandle(src, dst);
   }
 
   @override
-  Future<Uint8List> readFileBytes(String path) async {
+  Future<OpfsFileHandle> existingFileHandle(String path) async {
     if (opfsPathSegments(path).isEmpty) {
       throw opfsIsADirectoryException(path, 'Read failed');
     }
-    final handle = _handleAt(path);
-    if (handle == null) {
-      throw opfsNotFoundException(path, 'Read failed');
-    }
-    return opfsReadFileHandle(handle);
+    return _handleAt(path) ??
+        (throw opfsNotFoundException(path, 'Read failed'));
   }
 
   @override
-  Future<void> writeFileBytes(
-    String path,
-    Uint8List bytes, {
-    fs.FileMode mode = fs.FileMode.write,
-  }) async {
+  Future<OpfsWriteTarget> fileHandleForWrite(String path) async {
     if (opfsPathSegments(path).isEmpty) {
       throw opfsIsADirectoryException(path, 'Write failed');
     }
-    final handle = _handleAt(path);
-    if (handle == null) {
-      throw opfsNotFoundException(path, 'Write failed');
-    }
-    var content = bytes;
-    if (mode == fs.FileMode.append) {
-      final existing = await opfsReadFileHandle(handle);
-      if (existing.isNotEmpty) {
-        content = bytesListToBytes([existing, bytes]);
-      }
-    }
-    await opfsWriteFileHandle(handle, content);
+    return OpfsWriteTarget(
+      _handleAt(path) ?? (throw opfsNotFoundException(path, 'Write failed')),
+    );
   }
 
   @override

@@ -9,6 +9,7 @@
 library;
 
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 @JS('navigator')
@@ -97,6 +98,10 @@ extension type OpfsFileHandle._(JSObject _) implements OpfsHandle {
   external JSPromise<OpfsWritableFileStream> createWritable([
     OpfsCreateWritableOptions options,
   ]);
+
+  /// Moves the file to [name] in [parent], over a file of that name, in one
+  /// step. Not in every browser: see [opfsCanMove].
+  external JSPromise<JSAny?> move(OpfsDirectoryHandle parent, String name);
 }
 
 /// `FileSystemWritableFileStream`.
@@ -108,6 +113,9 @@ extension type OpfsWritableFileStream._(JSObject _) implements JSObject {
   external JSPromise<JSAny?> truncate(int size);
 
   external JSPromise<JSAny?> close();
+
+  /// Gives up what was written: the file stays as it was.
+  external JSPromise<JSAny?> abort();
 }
 
 /// `File` (a `Blob`) as returned by [OpfsFileHandle.getFile].
@@ -117,6 +125,27 @@ extension type OpfsFileBlob._(JSObject _) implements JSObject {
   external double get lastModified;
 
   external JSPromise<JSArrayBuffer> arrayBuffer();
+
+  /// The bytes from [start] to [end], read only when asked for.
+  external OpfsFileBlob slice(int start, int end);
+
+  external OpfsReadableStream stream();
+}
+
+/// `ReadableStream` of a [OpfsFileBlob].
+extension type OpfsReadableStream._(JSObject _) implements JSObject {
+  external OpfsStreamReader getReader();
+}
+
+extension type OpfsStreamReader._(JSObject _) implements JSObject {
+  external JSPromise<OpfsStreamReadResult> read();
+
+  external JSPromise<JSAny?> cancel();
+}
+
+extension type OpfsStreamReadResult._(JSObject _) implements JSObject {
+  external bool get done;
+  external JSUint8Array? get value;
 }
 
 /// Async iterator helper as returned by [OpfsDirectoryHandle.values].
@@ -151,14 +180,67 @@ Future<Uint8List> opfsReadFileHandle(OpfsFileHandle handle) async {
   return buffer.toDart.asUint8List();
 }
 
-/// Write all the bytes to a file handle, truncating any existing content.
-Future<void> opfsWriteFileHandle(OpfsFileHandle handle, Uint8List bytes) async {
-  final writable = await handle.createWritable().toDart;
-  try {
-    if (bytes.isNotEmpty) {
-      await writable.write(bytes.toJS).toDart;
+/// Whether [handle] can be moved ([OpfsFileHandle.move]).
+bool opfsCanMove(OpfsFileHandle handle) => handle.has('move');
+
+/// Opens a writer on [handle]. What it writes replaces the file when the writer
+/// is closed, never before. With [append] it starts from the file's content (which
+/// the browser copies) and writes at its end.
+Future<OpfsWritableFileStream> opfsOpenWritable(
+  OpfsFileHandle handle, {
+  bool append = false,
+}) async {
+  final writable = await handle
+      .createWritable(OpfsCreateWritableOptions(keepExistingData: append))
+      .toDart;
+  if (append) {
+    try {
+      final size = (await handle.getFile().toDart).size;
+      await writable.seek(size).toDart;
+    } catch (_) {
+      await opfsAbortWritable(writable);
+      rethrow;
     }
-  } finally {
-    await writable.close().toDart;
   }
+  return writable;
 }
+
+/// Aborts [writable]. A writer that failed or is closed has nothing left to give
+/// up, so a failure to abort is ignored.
+Future<void> opfsAbortWritable(OpfsWritableFileStream writable) async {
+  try {
+    await writable.abort().toDart;
+  } catch (_) {}
+}
+
+Future<void> _writeAll(
+  OpfsFileHandle handle,
+  JSAny? data, {
+  bool append = false,
+}) async {
+  final writable = await opfsOpenWritable(handle, append: append);
+  try {
+    if (data != null) {
+      await writable.write(data).toDart;
+    }
+  } catch (_) {
+    await opfsAbortWritable(writable);
+    rethrow;
+  }
+  await writable.close().toDart;
+}
+
+/// Write [bytes] to a file handle: in place of its content, or after it with
+/// [append]. A write that fails leaves the file as it was.
+Future<void> opfsWriteFileHandle(
+  OpfsFileHandle handle,
+  Uint8List bytes, {
+  bool append = false,
+}) => _writeAll(handle, bytes.isEmpty ? null : bytes.toJS, append: append);
+
+/// Replaces the content of [target] by that of [source]. The browser copies it:
+/// the bytes are never held in memory here.
+Future<void> opfsCopyFileHandle(
+  OpfsFileHandle source,
+  OpfsFileHandle target,
+) async => _writeAll(target, await source.getFile().toDart);
