@@ -13,6 +13,7 @@ browser, folder, out = sys.argv[1], sys.argv[2], sys.argv[3]
 limit = int(sys.argv[4]) if len(sys.argv) > 4 else 420
 finished, lines = threading.Event(), []
 closing, asked, hidden = False, time.monotonic(), 0
+marks: list[tuple[float, str]] = []
 
 CLOSER = (
     b"<script>(()=>{const ask=async()=>{try{const r=await fetch('/__close?v='+document.visibilityState,"
@@ -66,6 +67,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             asked = time.monotonic()
             line = urllib.parse.parse_qs(self.path.split('?', 1)[1])['x'][0]
             lines.append(line)
+            if line.startswith('MARK | '):
+                marks.append((time.time(), line[7:]))
             self.send_response(204)
             self.end_headers()
             if line.startswith('DONE'):
@@ -83,6 +86,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.answer(page, 'text/html; charset=utf-8')
             return
         super().do_GET()
+
+
+samples: list[tuple[float, int]] = []
+
+
+def sample() -> None:
+    """The resident memory of the renderers of our Chrome, in KiB."""
+    listing = subprocess.run(['ps', '-axo', 'rss=,command='], capture_output=True, text=True).stdout
+    total = sum(int(line.split(None, 1)[0]) for line in listing.splitlines() if profile in line and '--type=renderer' in line)
+    samples.append((time.time(), total))
 
 
 users_own = browser != 'safari' and running('Google Chrome' if browser == 'chrome' else 'firefox')
@@ -107,7 +120,9 @@ try:
         subprocess.run(['open', '-a', 'Safari', url], check=True)
     started = asked = time.monotonic()
     while time.monotonic() - started < limit:
-        if finished.wait(1):
+        if browser == 'chrome' and not finished.is_set():
+            sample()
+        if finished.wait(0.05 if browser == 'chrome' else 1):
             state = 'finished'
             break
         if browser == 'safari' and time.monotonic() - asked > 60:
@@ -155,3 +170,10 @@ finally:
         notes.append(f'free disk down {spent:.1f} GB')
     open(out, 'w').write('\n'.join(lines) + '\n')
     print(f"{browser}: {len(lines)} lines, {state}" + ''.join(f'; {n}' for n in notes))
+    if marks and samples:
+        idle = max((kib for at, kib in samples if marks[0][0] - 1.5 <= at <= marks[0][0]), default=0)
+        previous = marks[0][0] + 1.5
+        for at, name in marks[1:]:
+            peak = max((kib for t, kib in samples if previous <= t <= at), default=idle)
+            print(f'  {name}: renderer peak {(peak - idle) / 1024:+.0f} MiB over idle')
+            previous = at + 1.5

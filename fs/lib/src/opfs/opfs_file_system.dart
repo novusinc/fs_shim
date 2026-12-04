@@ -471,6 +471,17 @@ class FileSystemOpfsImpl extends Object
   Future<void> copyFile(fs.File file, String newPath) async {
     final segments = opfsPathSegments(file.path);
     final newSegments = opfsPathSegments(newPath);
+    final base = await workerBase;
+    if (base != null) {
+      // The worker checks both ends as it copies.
+      await OpfsWriterWorker.instance.copy(
+        base,
+        [...base, ...segments],
+        [...base, ...newSegments],
+        file.path,
+      );
+      return;
+    }
     if (segments.isEmpty) {
       throw opfsNotFoundException(file.path, 'Copy failed');
     }
@@ -499,16 +510,6 @@ class FileSystemOpfsImpl extends Object
       throw opfsIsADirectoryException(file.path, 'Copy failed');
     }
 
-    final base = await workerBase;
-    if (base != null) {
-      await OpfsWriterWorker.instance.copy(
-        base,
-        [...base, ...segments],
-        [...base, ...newSegments],
-        file.path,
-      );
-      return;
-    }
     final src = await parent.getFileHandle(name).toDart;
     final dst = await newParent
         .getFileHandle(newName, OpfsGetFileOptions(create: true))

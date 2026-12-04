@@ -142,9 +142,9 @@ function commit(base, temporary, path, append) {
   });
 }
 
-// A whole write in one message: nothing is made before the target is known to be writable.
+// A whole write in one message. The commit checks the target; a write that cannot take it is
+// discarded.
 async function whole(base, path, append, fill) {
-  await targetOf(path);
   const temporary = await openTemporary(base);
   try {
     await fill(temporary);
@@ -158,10 +158,15 @@ async function whole(base, path, append, fill) {
 
 const operations = {
   put: (m) => whole(m.base, m.path, m.append, (t) => writeAll(t, new Uint8Array(m.data))),
-  copy: (m) => whole(m.base, m.path, false, async (t) => {
+  async copy(m) {
+    if (m.from.length === 0) throw failure('notFound');
     const directory = await directoryAt(m.from.slice(0, -1));
-    await pour(await (await directory.getFileHandle(m.from[m.from.length - 1])).getFile(), t);
-  }),
+    let source;
+    try { source = await directory.getFileHandle(m.from[m.from.length - 1]); }
+    catch (error) { throw failure(error.name === 'TypeMismatchError' ? 'isDirectory' : 'notFound'); }
+    const file = await source.getFile();
+    await whole(m.base, m.path, false, (t) => pour(file, t));
+  },
   async open(m) {
     const temporary = await openTemporary(m.base);
     writers.set(temporary.name, temporary);
