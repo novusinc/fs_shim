@@ -296,6 +296,18 @@ void main() {
         expect(await target.readAsBytes(), filled(_written, 2));
       },
     );
+    test('into a folder deleted meanwhile fails, and leaves it gone', () async {
+      final sub = fs.directory(fs.path.join(dir.path, 'sub'));
+      await sub.create();
+      final sink = fs.file(fs.path.join(sub.path, 'a')).openWrite()
+        ..add(filled(_written, 1));
+      await sink.flush();
+
+      await sub.delete(recursive: true);
+
+      await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
+      expect(await sub.exists(), isFalse);
+    });
   });
 
   group('writers of one file', () {
