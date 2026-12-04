@@ -14,6 +14,12 @@ OpfsError get _isADirectoryError => OpfsError(21, 'Is a directory');
 
 OpfsError get _invalidArgumentError => OpfsError(22, 'Invalid argument');
 
+OpfsError get _noSpaceError => OpfsError(28, 'No space left on device');
+
+OpfsError get _busyError => OpfsError(16, 'Device or resource busy');
+
+OpfsError get _ioError => OpfsError(5, 'Input/output error');
+
 /// OpfsError representation.
 class OpfsError implements fs.OSError {
   OpfsError(this.errorCode, this.message);
@@ -52,6 +58,18 @@ OpfsFileSystemException opfsInvalidArgumentException(String path, String msg) =>
       msg,
       _invalidArgumentError,
     );
+
+/// The browser's quota, or the disk, is full.
+OpfsFileSystemException opfsNoSpaceException(String path, String msg) =>
+    OpfsFileSystemException(28, path, msg, _noSpaceError);
+
+/// Something else holds the file.
+OpfsFileSystemException opfsBusyException(String path, String msg) =>
+    OpfsFileSystemException(16, path, msg, _busyError);
+
+/// A read or write failed for a reason of the browser's.
+OpfsFileSystemException opfsIoException(String path, String msg) =>
+    OpfsFileSystemException(5, path, msg, _ioError);
 
 OpfsFileSystemException opfsNotEmptyException(String path, String msg) =>
     OpfsFileSystemException(

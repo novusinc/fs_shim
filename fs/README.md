@@ -205,6 +205,20 @@ final fs = fileSystemOpfsWeb;
 
 There is a single OPFS per origin, `fileSystemOpfsWeb` is a shared instance.
 
+A file only ever changes to whole content: what is written goes into a
+temporary file (in `.fs_shim_tmp` at the root, not listed) that takes the
+file's place on `close`. Until then the file keeps its old content and can be
+read, renamed or deleted. A temporary file left by a page closed in the middle
+of a write is removed by a later one, once a day old.
+
+Writing is done in a dedicated worker of the library's, which needs:
+
+- a context that can start a worker from a `blob:` URL: not a service worker
+  (it can read), and with a content security policy, one that allows `blob:`
+  workers (`worker-src blob:`);
+- Safari 15.2 or later (before Safari 15.4, writers of one file take turns
+  within a page only).
+
 When to use OPFS instead of `fileSystemWeb`:
 
 - OPFS uses the browser's native file storage, well suited for large files

@@ -20,8 +20,10 @@ import 'package:meta/meta.dart';
 class MemorySink implements FileStreamSink {
   /// Memory sink.
   MemorySink() {
-    // An error is reported by close() too, never as unhandled.
+    // An error is reported by close() too, never as unhandled: not from [done], and not
+    // from the future [addError] completes, which close() waits for.
     _doneCompleter.future.ignore();
+    _completer.future.ignore();
   }
 
   final _chunks = <Uint8List>[];

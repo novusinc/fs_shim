@@ -1,0 +1,604 @@
+/// Writing the origin private file system through the writer worker: a file only ever
+/// changes to whole content, writers of one file take turns, and nothing is written there
+/// with `createWritable` (Safari leaves a copy of every file written with it on disk).
+@TestOn('browser')
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
+import 'dart:typed_data';
+
+import 'package:fs_shim/fs_opfs_web.dart';
+import 'package:fs_shim/src/opfs/opfs_file_system.dart';
+import 'package:fs_shim/src/opfs/opfs_fs.dart' show opfsPathSegments;
+import 'package:fs_shim/src/opfs/opfs_writer_worker.dart';
+import 'package:test/test.dart';
+import 'package:web/web.dart' as web;
+
+const _mib = 1024 * 1024;
+
+/// More than a sink keeps: once `flush` returns, it is in the temporary file.
+const _written = 2 * OpfsWriteStreamSink.highWater;
+
+/// The page's own writes, as for a folder outside the origin private file system.
+class _PageFileSystem extends FileSystemOpfsImpl {
+  @override
+  Future<List<String>?> get workerBase async => null;
+}
+
+@JS('Function')
+extension type _Function._(JSFunction _) implements JSFunction {
+  external factory _Function(String count, String original, String body);
+}
+
+@JS('Worker')
+extension type _Worker._(JSObject _) implements JSObject {
+  external factory _Worker(String url);
+  external set onmessage(JSFunction handler);
+  external void terminate();
+}
+
+/// Opens a synchronous access handle on the file at [segments] in a worker of the test's
+/// own, as another user of the file would; the returned function lets it go.
+Future<void Function()> _holdOpen(List<String> segments) async {
+  final source =
+      """
+(async () => {
+  let directory = await navigator.storage.getDirectory();
+  const path = ${jsonEncode(segments)};
+  for (const name of path.slice(0, -1)) directory = await directory.getDirectoryHandle(name);
+  globalThis.held = await (await directory.getFileHandle(path.at(-1))).createSyncAccessHandle();
+  postMessage('held');
+})();
+""";
+  final url = web.URL.createObjectURL(
+    web.Blob([source.toJS].toJS, web.BlobPropertyBag(type: 'text/javascript')),
+  );
+  final worker = _Worker(url);
+  final held = Completer<void>();
+  worker.onmessage = ((JSObject _) => held.complete()).toJS;
+  await held.future;
+  web.URL.revokeObjectURL(url);
+  return () => worker.terminate();
+}
+
+/// Counts the page's calls of `createWritable` while [body] runs.
+Future<int> _createWritableCalls(Future<void> Function() body) async {
+  final prototype =
+      (globalContext['FileSystemFileHandle']! as JSObject)['prototype']!
+          as JSObject;
+  final original = prototype['createWritable']! as JSFunction;
+  var calls = 0;
+  // A function of the page's that counts, then calls the browser's on the same handle.
+  final wrap = _Function(
+    'count',
+    'original',
+    'return function(options) { count(); return original.call(this, options); }',
+  );
+  prototype['createWritable'] = wrap.callAsFunction(
+    null,
+    (() {
+      calls++;
+    }).toJS,
+    original,
+  );
+  try {
+    await body();
+  } finally {
+    prototype['createWritable'] = original;
+  }
+  return calls;
+}
+
+void main() {
+  final fs = fileSystemOpfsWeb;
+  late Directory dir;
+  var count = 0;
+
+  String unique() =>
+      'writer_${DateTime.now().microsecondsSinceEpoch}_${count++}';
+
+  setUp(() async {
+    dir = fs.directory(fs.path.join(fs.path.separator, unique()));
+    await dir.create(recursive: true);
+  });
+  tearDown(() async {
+    if (await dir.exists()) await dir.delete(recursive: true);
+  });
+
+  File file(String name) => fs.file(fs.path.join(dir.path, name));
+
+  Uint8List pattern(int length, [int seed = 0]) {
+    final bytes = Uint8List(length);
+    for (var i = 0; i < length; i++) {
+      bytes[i] = (i * 31 + (i >> 12) + seed) & 0xff;
+    }
+    return bytes;
+  }
+
+  Uint8List filled(int length, int value) =>
+      Uint8List(length)..fillRange(0, length, value);
+
+  Uint8List joined(List<List<int>> chunks) {
+    final builder = BytesBuilder(copy: false);
+    chunks.forEach(builder.add);
+    return builder.takeBytes();
+  }
+
+  /// A file system rooted at a folder of the origin private file system of its own.
+  Future<(FileSystem, web.FileSystemDirectoryHandle, String)> ownRoot() async {
+    final name = unique();
+    final root = await web.window.navigator.storage.getDirectory().toDart;
+    final handle = await root
+        .getDirectoryHandle(
+          name,
+          web.FileSystemGetDirectoryOptions(create: true),
+        )
+        .toDart;
+    addTearDown(
+      () => root
+          .removeEntry(name, web.FileSystemRemoveOptions(recursive: true))
+          .toDart,
+    );
+    return (
+      FileSystemOpfsWeb.withRootHandle(
+        FileSystemOpfsWebDirectoryHandle.fromJsObject(handle),
+      ),
+      handle,
+      name,
+    );
+  }
+
+  Future<List<String>> temporaryFiles(FileSystem fs) async {
+    final folder = fs.directory(
+      fs.path.join(fs.path.separator, opfsTemporaryDirectoryName),
+    );
+    if (!await folder.exists()) return [];
+    return [await for (final entity in folder.list()) entity.path];
+  }
+
+  group('a write', () {
+    test('replaces the file only when it is closed', () async {
+      final target = file('a');
+      for (final size in [3, _written]) {
+        await target.writeAsString('old');
+        final sink = target.openWrite();
+        sink.add(filled(size, 65));
+        await sink.flush();
+        expect(
+          await target.readAsString(),
+          'old',
+          reason: '$size bytes not yet there',
+        );
+        await sink.close();
+        expect(await target.readAsBytes(), filled(size, 65));
+      }
+    });
+
+    test('may reuse a buffer it added', () async {
+      final target = file('a');
+      final buffer = Uint8List.fromList([1, 2, 3]);
+
+      final sink = target.openWrite();
+      sink.add(buffer);
+      buffer.fillRange(0, 3, 9);
+      sink.add(buffer);
+      await sink.close();
+
+      expect(await target.readAsBytes(), [1, 2, 3, 9, 9, 9]);
+    });
+
+    test('keeps the bytes given to writeAsBytes', () async {
+      final bytes = pattern(100);
+      await file('a').writeAsBytes(bytes);
+      expect(bytes, pattern(100));
+    });
+
+    test('given up leaves the file as it was, and makes none', () async {
+      final existing = file('existing');
+      await existing.writeAsString('old');
+      final created = file('created');
+
+      for (final target in [existing, created]) {
+        for (final size in [3, 2 * _mib]) {
+          final sink = target.openWrite();
+          sink.add(filled(size, 1));
+          sink.addError(StateError('stop'));
+          // Reported by close, never as unhandled, however long close is in coming.
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await expectLater(sink.close(), throwsStateError);
+        }
+      }
+
+      expect(await existing.readAsString(), 'old');
+      expect(await created.exists(), isFalse);
+    });
+
+    test('of a source that fails fails addStream', () async {
+      final sink = file('a').openWrite();
+
+      await expectLater(
+        sink.addStream(Stream<List<int>>.error(StateError('source'))),
+        throwsStateError,
+      );
+      await sink.close();
+    });
+
+    test(
+      'into a directory that is not there fails when it is closed',
+      () async {
+        for (final size in [1, 2 * _mib]) {
+          final sink = fs.file(fs.path.join(dir.path, 'no', 'a')).openWrite();
+          sink.add(filled(size, 1));
+          await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
+          await expectLater(sink.done, throwsA(isA<FileSystemException>()));
+        }
+      },
+    );
+
+    test('of a large stream holds its source back', () async {
+      const chunkSize = 256 * 1024;
+      const chunks = 40;
+      var pauses = 0;
+      final source = StreamController<List<int>>(onPause: () => pauses++);
+      for (var i = 0; i < chunks; i++) {
+        source.add(pattern(chunkSize, i));
+      }
+      unawaited(source.close());
+
+      final target = file('large');
+      final sink = target.openWrite();
+      await sink.addStream(source.stream);
+      await sink.close();
+
+      expect(pauses, greaterThan(0));
+      final written = await target.readAsBytes();
+      expect(written.length, chunks * chunkSize);
+      for (var i = 0; i < chunks; i++) {
+        expect(
+          Uint8List.sublistView(written, i * chunkSize, (i + 1) * chunkSize),
+          pattern(chunkSize, i),
+          reason: 'chunk $i',
+        );
+      }
+    });
+
+    test('appends, through a sink and in one call, to what is there', () async {
+      final target = file('a');
+      await target.writeAsBytes(pattern(2 * _mib));
+
+      final sink = target.openWrite(mode: FileMode.append);
+      sink.add([1, 2]);
+      await sink.close();
+      await target.writeAsBytes(Uint8List.fromList([3]), mode: FileMode.append);
+
+      final written = await target.readAsBytes();
+      expect(written.length, 2 * _mib + 3);
+      expect(written.sublist(0, 2 * _mib), pattern(2 * _mib));
+      expect(written.sublist(2 * _mib), [1, 2, 3]);
+    });
+
+    test(
+      'leaves the file free to be read, renamed and deleted until closed',
+      () async {
+        final target = file('a');
+        await target.writeAsString('old');
+        final sink = target.openWrite()..add(filled(_written, 2));
+        await sink.flush();
+
+        expect(await target.readAsString(), 'old');
+        final other = await target.rename(file('b').path);
+        await other.delete();
+        await sink.close();
+
+        expect(await target.readAsBytes(), filled(_written, 2));
+      },
+    );
+  });
+
+  group('writers of one file', () {
+    test('at once all succeed, and the file is one of theirs whole', () async {
+      final target = file('a');
+      await Future.wait([
+        for (var i = 0; i < 16; i++)
+          () async {
+            final sink = target.openWrite()..add(filled(100 * 1024, i));
+            await sink.close();
+          }(),
+        for (var i = 16; i < 32; i++)
+          target.writeAsBytes(filled(100 * 1024, i)),
+      ]);
+
+      final written = await target.readAsBytes();
+      expect(written.length, 100 * 1024);
+      expect(written.toSet(), hasLength(1));
+    });
+
+    test('appending at once keep every append', () async {
+      final target = file('a');
+      await target.writeAsBytes(filled(10, 0));
+
+      await Future.wait([
+        for (var i = 1; i <= 8; i++)
+          target.writeAsBytes(filled(10, i), mode: FileMode.append),
+        for (var i = 9; i <= 12; i++)
+          () async {
+            final sink = target.openWrite(mode: FileMode.append)
+              ..add(filled(100 * 1024, i));
+            await sink.close();
+          }(),
+      ]);
+
+      final written = await target.readAsBytes();
+      expect(written.length, 10 + 8 * 10 + 4 * 100 * 1024);
+      expect(written.toSet(), {for (var i = 0; i <= 12; i++) i});
+    });
+
+    test('let a removal and a rename wait for a long write', () async {
+      for (final then in <Future<void> Function(File)>[
+        (target) => target.delete(),
+        (target) async => target.rename(file('moved').path),
+      ]) {
+        final target = file('a');
+        await target.writeAsString('old');
+        final writing = target.writeAsBytes(filled(32 * _mib, 7));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await Future.wait([writing, then(target)]);
+      }
+    });
+
+    test('wait for whoever holds the lock of the file', () async {
+      final target = file('a');
+      await target.writeAsString('old');
+      final name = opfsLockName(opfsPathSegments(target.path));
+      final held = Completer<void>();
+      final release = Completer<JSAny?>();
+      final holding = web.window.navigator.locks
+          .request(
+            name,
+            ((web.Lock? _) {
+              held.complete();
+              return release.future.toJS;
+            }).toJS,
+          )
+          .toDart;
+      await held.future;
+
+      var done = false;
+      final writing = target.writeAsString('new').then((_) => done = true);
+      // Wait until the write is queued for the lock, which proves it is waiting.
+      Future<bool> queued() async {
+        final snapshot = await web.window.navigator.locks.query().toDart;
+        return snapshot.pending.toDart.any((lock) => lock.name == name);
+      }
+
+      while (!await queued()) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(done, isFalse);
+      expect(await target.readAsString(), 'old');
+
+      release.complete(null);
+      await writing;
+      await holding;
+      expect(await target.readAsString(), 'new');
+    });
+  });
+
+  group('a read', () {
+    test('gives up to 16 MiB in one piece, and more in pieces', () async {
+      final target = file('large');
+      await target.writeAsBytes(pattern(8 * _mib));
+      expect(await target.openRead().toList(), hasLength(1));
+
+      final bytes = pattern(20 * _mib);
+      await target.writeAsBytes(bytes);
+      final pieces = await target.openRead().toList();
+      expect(pieces.map((p) => p.length), [16 * _mib, 4 * _mib]);
+      expect(joined(pieces), bytes);
+
+      const start = 17 * _mib + 7;
+      expect(
+        joined(await target.openRead(start, start + 100).toList()),
+        bytes.sublist(start, start + 100),
+      );
+      expect(await target.openRead(start, start).toList(), isEmpty);
+      expect(await target.readAsBytes(), bytes);
+    });
+
+    test('that stops early can be followed by a write', () async {
+      final target = file('large');
+      await target.writeAsBytes(pattern(20 * _mib));
+
+      await target.openRead().first;
+      await target.writeAsString('after');
+
+      expect(await target.readAsString(), 'after');
+    });
+
+    test(
+      'of a file replaced or removed meanwhile gives what it began with',
+      () async {
+        final bytes = filled(40 * _mib, 5);
+        for (final change in <Future<void> Function(File)>[
+          (target) => target.writeAsString('small'),
+          (target) async {
+            final sink = target.openWrite()..add(filled(40 * _mib, 6));
+            await sink.close();
+          },
+          (target) => target.delete(),
+        ]) {
+          final target = file('a');
+          await target.writeAsBytes(bytes);
+          final read = <List<int>>[];
+          var changed = false;
+          await for (final piece in target.openRead()) {
+            read.add(piece);
+            if (!changed) {
+              changed = true;
+              await change(target);
+            }
+          }
+
+          expect(joined(read), bytes);
+        }
+      },
+    );
+  });
+
+  group('files', () {
+    test('are copied, and renamed over another keeping their time', () async {
+      final bytes = pattern(4 * _mib);
+      final source = file('source');
+      await source.writeAsBytes(bytes);
+      final other = file('other');
+      await other.writeAsString('in the way');
+
+      final copy = await source.copy(file('copy').path);
+      expect(await copy.readAsBytes(), bytes);
+
+      final modified = (await source.stat()).modified;
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      final moved = await source.rename(other.path);
+      expect(await source.exists(), isFalse);
+      expect(await other.readAsBytes(), bytes);
+      expect((await moved.stat()).modified, modified);
+    });
+
+    test('are never written with createWritable', () async {
+      final calls = await _createWritableCalls(() async {
+        final a = file('a');
+        await a.writeAsString('one');
+        await a.writeAsString('two', mode: FileMode.append);
+        final sink = a.openWrite()..add(filled(2 * _mib, 1));
+        await sink.close();
+        final appended = a.openWrite(mode: FileMode.append)..add([1]);
+        await appended.close();
+        await a.copy(file('b').path);
+        await file('b').rename(file('c').path);
+        final sub = fs.directory(fs.path.join(dir.path, 'sub'));
+        await sub.create();
+        await fs.file(fs.path.join(sub.path, 'd')).writeAsString('d');
+        await sub.rename(fs.path.join(dir.path, 'moved'));
+        await file('c').delete();
+      });
+      expect(calls, 0);
+    });
+
+    test('outside the private file system are written from the page', () async {
+      final page = _PageFileSystem();
+      File paged(String name) => page.file(page.path.join(dir.path, name));
+
+      final calls = await _createWritableCalls(() async {
+        final a = paged('a');
+        await a.writeAsString('one');
+        await a.writeAsString(' two', mode: FileMode.append);
+        final sink = paged('b').openWrite()..add(filled(2 * _mib, 1));
+        await sink.close();
+        await paged('b').copy(paged('c').path);
+        await paged('c').rename(paged('d').path);
+      });
+
+      expect(calls, greaterThan(0));
+      expect(await paged('a').readAsString(), 'one two');
+      expect(await paged('d').readAsBytes(), filled(2 * _mib, 1));
+    });
+  });
+
+  group('the temporary folder', () {
+    test('is not listed, and empty after writes done and given up', () async {
+      final (own, _, _) = await ownRoot();
+      File at(String name) => own.file(own.path.join(own.path.separator, name));
+
+      await at('a').writeAsString('a');
+      final sink = at('b').openWrite()..add(filled(2 * _mib, 1));
+      await sink.close();
+      final givenUp = at('c').openWrite()..add(filled(_written, 1));
+      await givenUp.flush();
+      givenUp.addError(StateError('stop'));
+      await expectLater(givenUp.close(), throwsStateError);
+      await expectLater(
+        own
+            .file(own.path.join(own.path.separator, 'no', 'd'))
+            .writeAsString('d'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final listed = [
+        await for (final e in own.directory(own.path.separator).list())
+          own.path.basename(e.path),
+      ];
+      expect(listed, unorderedEquals(['a', 'b']));
+      expect(await temporaryFiles(own), isEmpty);
+    });
+
+    test('loses what a stopped worker left to a later write', () async {
+      final (own, _, _) = await ownRoot();
+      File at(String name) => own.file(own.path.join(own.path.separator, name));
+      // A write whose worker stops, as when its page closes in the middle of it.
+      final sink = at('a').openWrite()..add(filled(_written, 1));
+      await sink.flush();
+      OpfsWriterWorker.instance.stopForTest();
+      await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
+      final left = await temporaryFiles(own);
+      expect(left, hasLength(1));
+
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      final before = OpfsWriterWorker.abandonedAfter;
+      addTearDown(() => OpfsWriterWorker.abandonedAfter = before);
+      OpfsWriterWorker.abandonedAfter = const Duration(seconds: 1);
+      await at('b').writeAsString('b');
+
+      while ((await temporaryFiles(own)).contains(left.single)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+  });
+
+  group('the writer worker', () {
+    test(
+      'once stopped fails what it was writing, and the next write starts another',
+      () async {
+        final (own, _, _) = await ownRoot();
+        final target = own.file(own.path.join(own.path.separator, 'a'));
+        await target.writeAsString('old');
+        final sink = target.openWrite()..add(filled(_written, 1));
+        await sink.flush();
+
+        OpfsWriterWorker.instance.stopForTest();
+        sink.add(filled(_written, 2));
+        await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
+
+        expect(await target.readAsString(), 'old');
+        await target.writeAsString('new');
+        expect(await target.readAsString(), 'new');
+      },
+    );
+
+    test('fails a write the browser refuses, with why', () async {
+      final target = file('a');
+      await target.writeAsString('old');
+      final release = await _holdOpen(opfsPathSegments(target.path));
+      addTearDown(release);
+
+      await expectLater(
+        target.writeAsString('new'),
+        throwsA(
+          isA<FileSystemException>().having((e) => e.status, 'status', 16),
+        ),
+      );
+    });
+
+    test('reports the browser errors as file system exceptions', () {
+      FileSystemException of(String name) =>
+          opfsWriterException(null, name, 'why', '/a', 'Write failed');
+
+      expect(of('QuotaExceededError').status, 28);
+      expect(of('NoModificationAllowedError').status, 16);
+      expect(of('SomethingElse').status, 5);
+      expect('${of('SomethingElse')}', contains('SomethingElse'));
+    });
+  });
+}
