@@ -42,6 +42,19 @@ class FileSystemOpfsFileHandlesImpl extends FileSystemOpfsImpl {
     '$operation is not supported on a file system made of file handles',
   );
 
+  /// The files are the person's own, outside the origin private file system.
+  @override
+  Future<List<String>?> get workerBase async => null;
+
+  @override
+  Future<OpfsFileHandle> existingFileHandle(String path) async {
+    if (opfsPathSegments(path).isEmpty) {
+      throw opfsIsADirectoryException(path, 'Read failed');
+    }
+    return _handleAt(path) ??
+        (throw opfsNotFoundException(path, 'Read failed'));
+  }
+
   @override
   bool operator ==(Object other) => identical(this, other);
 
