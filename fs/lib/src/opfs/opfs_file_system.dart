@@ -608,7 +608,10 @@ class FileSystemOpfsImpl extends Object
   }
 
   /// How much of a file [openRead] gives at a time.
-  static const readPieceSize = 16 * 1024 * 1024;
+  static const readPieceSize = int.fromEnvironment(
+    'EXP_PIECE',
+    defaultValue: 16 * 1024 * 1024,
+  );
 
   Stream<Uint8List> openRead(fs.File file, int? start, int? end) async* {
     final handle = await existingFileHandle(file.path);
@@ -620,13 +623,20 @@ class FileSystemOpfsImpl extends Object
       from = range.start;
       to = range.end;
     }
-    yield* opfsReadPieces(blob, from, to, readPieceSize, file.path);
+    final piece =
+        const bool.fromEnvironment('EXP_LARGE_PIECES') &&
+            to - from > readPieceSize
+        ? 1024 * 1024
+        : readPieceSize;
+    yield* opfsReadPieces(blob, from, to, piece, file.path);
   }
 
   FileStreamSink openWrite(
     fs.File file, {
     fs.FileMode mode = fs.FileMode.write,
   }) {
+    if (const bool.fromEnvironment('EXP_POOL'))
+      return OpfsPooledSink(this, file, mode);
     if (mode == fs.FileMode.read) {
       throw ArgumentError("Invalid file mode '$mode' for this operation");
     }
@@ -746,9 +756,12 @@ class OpfsWriteStreamSink extends MemorySink {
     final worker = OpfsWriterWorker.instance;
     final writer = _writer ??= await worker.open(base, _file.path);
     while (contentLength > 0) {
-      final bytes = takeContent();
-      _inFlight = bytes.length;
-      await worker.write(writer, bytes, _file.path);
+      _inFlight = contentLength;
+      if (const bool.fromEnvironment('EXP_NO_MERGE')) {
+        await worker.writeParts(writer, takeChunks(), _file.path);
+      } else {
+        await worker.write(writer, takeContent(), _file.path);
+      }
       _inFlight = 0;
     }
   }
@@ -819,5 +832,160 @@ class OpfsWriteStreamSink extends MemorySink {
       _file.path,
       append: _mode == fs.FileMode.append,
     );
+  }
+}
+
+@JS('ArrayBuffer')
+extension type _Buffer._(JSObject _) implements JSObject {
+  external factory _Buffer(int length);
+}
+
+/// Experiment: writes through buffers that the worker hands back, so a long write
+/// allocates none after the first few.
+class OpfsPooledSink extends MemorySink {
+  OpfsPooledSink(this._fs, this._file, this._mode);
+
+  static const size = int.fromEnvironment('EXP_BUF', defaultValue: 1 << 20);
+  static final _free = <JSObject>[];
+
+  final FileSystemOpfsImpl _fs;
+  final fs.File _file;
+  final fs.FileMode _mode;
+
+  JSObject? _current;
+  Uint8List? _view;
+  var _used = 0;
+  final _queue = <(JSObject, int)>[];
+  var _queued = 0;
+  var _inFlight = 0;
+  List<String>? _base;
+  String? _writer;
+  Future<void> _writes = Future<void>.value();
+  var _busy = false;
+  Future<void>? _closed;
+  (Object, StackTrace)? _failure;
+
+  static void _recycle(JSObject buffer) {
+    if (_free.length < 8) _free.add(buffer);
+  }
+
+  void _seal() {
+    if (_used == 0) return;
+    _queue.add((_current!, _used));
+    _queued += _used;
+    _current = null;
+    _view = null;
+    _used = 0;
+  }
+
+  @override
+  void add(List<int> data) {
+    var offset = 0;
+    while (offset < data.length) {
+      if (_current == null) {
+        _current = _free.isEmpty ? _Buffer(size) : _free.removeLast();
+        _view = (_current! as JSArrayBuffer).toDart.asUint8List();
+      }
+      final room = size - _used;
+      final take = data.length - offset < room ? data.length - offset : room;
+      _view!.setRange(_used, _used + take, data, offset);
+      _used += take;
+      offset += take;
+      if (_used == size) _seal();
+    }
+    _pump();
+  }
+
+  void _pump() {
+    if (_busy ||
+        _failure != null ||
+        _closed != null ||
+        _queued + _used < 64 * 1024)
+      return;
+    _busy = true;
+    _writes = _drain()
+        .then<void>(
+          (_) {},
+          onError: (Object e, StackTrace s) {
+            _failure = (e, s);
+          },
+        )
+        .whenComplete(() {
+          _busy = false;
+          _pump();
+        });
+  }
+
+  Future<void> _drain() async {
+    final base = _base ??= (await _fs.workerBase)!;
+    final worker = OpfsWriterWorker.instance;
+    final writer = _writer ??= await worker.open(base, _file.path);
+    while (_queued + _used > 0) {
+      if (_queue.isEmpty) _seal();
+      final (buffer, length) = _queue.removeAt(0);
+      _queued -= length;
+      _inFlight = length;
+      _recycle(await worker.writePooled(writer, buffer, length, _file.path));
+      _inFlight = 0;
+    }
+  }
+
+  bool get _full => _queued + _used + _inFlight > OpfsWriteStreamSink.highWater;
+
+  @override
+  Future<void> flush() async {
+    while (_busy && _full) {
+      await _writes;
+    }
+  }
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    await for (final data in stream) {
+      add(data);
+      if (_full) await flush();
+    }
+  }
+
+  @override
+  Future close() => _closed ??= super.close();
+
+  @override
+  Future<void> onClose() async {
+    while (_busy) {
+      await _writes;
+    }
+    if (_failure case (final error, final stackTrace))
+      Error.throwWithStackTrace(error, stackTrace);
+    final base = _base ??= (await _fs.workerBase)!;
+    final target = [...base, ...opfsPathSegments(_file.path)];
+    final worker = OpfsWriterWorker.instance;
+    final append = _mode == fs.FileMode.append;
+    final writer = _writer;
+    if (writer == null) {
+      _seal();
+      if (_queue.isEmpty) {
+        await _fs.writeOwnedBytes(base, _file.path, Uint8List(0), _mode);
+        return;
+      }
+      final (buffer, length) = _queue.removeAt(0);
+      _recycle(
+        await worker.putPooled(
+          base,
+          target,
+          buffer,
+          length,
+          _file.path,
+          append: append,
+        ),
+      );
+      return;
+    }
+    _seal();
+    while (_queue.isNotEmpty) {
+      final (buffer, length) = _queue.removeAt(0);
+      _recycle(await worker.writePooled(writer, buffer, length, _file.path));
+    }
+    await worker.commit(writer, base, target, _file.path, append: append);
   }
 }

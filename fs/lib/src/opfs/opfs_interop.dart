@@ -10,6 +10,7 @@ library;
 
 import 'dart:async';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'opfs_file_system_exception.dart';
@@ -185,9 +186,36 @@ Stream<Uint8List> opfsReadPieces(
   var left = to - from;
   if (left <= 0) return;
   final source = from == 0 && to == file.size ? file : file.slice(from, to);
+  if (const bool.fromEnvironment('EXP_BYOB_READ')) {
+    yield* _piecesInto(source, left, size, path);
+    return;
+  }
   final reader = source.stream().getReader();
   Uint8List? piece;
   var filled = 0;
+  if (const bool.fromEnvironment('EXP_PASS') && size < to - from) {
+    // Experiment: the stream's own chunks, as they come.
+    try {
+      while (left > 0) {
+        final result = await reader.read().toDart;
+        if (result.done) break;
+        final chunk = result.value!.toDart;
+        final take = chunk.length < left ? chunk.length : left;
+        left -= take;
+        yield take == chunk.length
+            ? chunk
+            : Uint8List.sublistView(chunk, 0, take);
+      }
+      if (left != 0)
+        throw opfsIoException(
+          path,
+          'Read failed: the file changed while it was being read',
+        );
+    } finally {
+      unawaited(reader.cancel().toDart.then<void>((_) {}, onError: (_) {}));
+    }
+    return;
+  }
   try {
     while (left > 0) {
       final result = await reader.read().toDart;
@@ -256,5 +284,68 @@ Future<void> opfsWriteFileHandle(OpfsFileHandle handle, Uint8List bytes) async {
     }
   } finally {
     await writable.close().toDart;
+  }
+}
+
+@JS('ArrayBuffer')
+extension type _Buffer._(JSObject _) implements JSObject {
+  external factory _Buffer(int length);
+}
+
+@JS('Uint8Array')
+extension type _View._(JSObject _) implements JSObject {
+  external factory _View(JSObject buffer, [int offset, int length]);
+  external JSObject get buffer;
+  external int get byteLength;
+}
+
+extension type _ByobStream._(JSObject _) implements JSObject {
+  external _ByobReader getReader(JSObject options);
+}
+
+extension type _ByobReader._(JSObject _) implements JSObject {
+  external JSPromise<_ByobResult> read(_View view);
+  external JSPromise<JSAny?> cancel();
+}
+
+extension type _ByobResult._(JSObject _) implements JSObject {
+  external bool get done;
+  external _View? get value;
+}
+
+/// Experiment: each piece is filled in place by the browser (a BYOB reader), with no
+/// chunk of the stream's own in between.
+Stream<Uint8List> _piecesInto(
+  OpfsFileBlob source,
+  int length,
+  int size,
+  String path,
+) async* {
+  final options = JSObject()..setProperty('mode'.toJS, 'byob'.toJS);
+  final reader = (source.stream() as _ByobStream).getReader(options);
+  var left = length;
+  try {
+    while (left > 0) {
+      final wanted = left < size ? left : size;
+      JSObject buffer = _Buffer(wanted);
+      var filled = 0;
+      while (filled < wanted) {
+        final result = await reader
+            .read(_View(buffer, filled, wanted - filled))
+            .toDart;
+        if (result.done) {
+          throw opfsIoException(
+            path,
+            'Read failed: the file changed while it was being read',
+          );
+        }
+        buffer = result.value!.buffer;
+        filled += result.value!.byteLength;
+      }
+      left -= wanted;
+      yield (_View(buffer) as JSUint8Array).toDart;
+    }
+  } finally {
+    unawaited(reader.cancel().toDart.then<void>((_) {}, onError: (_) {}));
   }
 }

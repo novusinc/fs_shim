@@ -26,6 +26,10 @@ String opfsLockName(List<String> segments) => 'fs_shim:${segments.join('/')}';
 const _source = r'''
 const TEMPORARY = '.fs_shim_tmp';
 const writers = new Map();
+let byobCopy = false;
+let syncCopy = false;
+let reused = null;
+let collecting = null;
 // How old a temporary file nobody holds must be to be taken as abandoned, in ms.
 let abandonedAfter = 24 * 60 * 60 * 1000;
 const swept = new Set();
@@ -104,6 +108,7 @@ function writeAll(temporary, bytes) {
 
 // Adds the whole of [file], read through its stream so it is one content however it changes.
 async function pour(file, temporary) {
+  if (byobCopy) return pourInto(file, temporary);
   const reader = file.stream().getReader();
   let total = 0;
   for (;;) {
@@ -113,6 +118,45 @@ async function pour(file, temporary) {
     total += value.length;
   }
   if (total !== file.size) throw new DOMException('The file changed while it was being read', 'NotReadableError');
+}
+
+async function pourInto(file, temporary) {
+  const reader = file.stream().getReader({ mode: 'byob' });
+  let buffer = new ArrayBuffer(1 << 20);
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read(new Uint8Array(buffer));
+    if (done) break;
+    writeAll(temporary, value);
+    total += value.length;
+    buffer = value.buffer;
+  }
+  if (total !== file.size) throw new DOMException('The file changed while it was being read', 'NotReadableError');
+}
+
+function writeData(temporary, m) {
+  if (Array.isArray(m.data)) { for (const part of m.data) writeAll(temporary, new Uint8Array(part)); return; }
+  writeAll(temporary, new Uint8Array(m.data, 0, m.length ?? m.data.byteLength));
+}
+
+// Experiment: adds the whole of the file of [handle] through a synchronous access handle,
+// into one buffer kept for every copy.
+async function pourHandle(handle, temporary) {
+  const access = await handle.createSyncAccessHandle();
+  try {
+    reused ??= new Uint8Array(1 << 20);
+    const size = await access.getSize();
+    let at = 0;
+    while (at < size) {
+      const read = access.read(reused, { at });
+      if (!read) break;
+      writeAll(temporary, reused.subarray(0, read));
+      at += read;
+    }
+    if (at !== size) throw new DOMException('The file changed while it was being read', 'NotReadableError');
+  } finally {
+    await access.close();
+  }
 }
 
 async function finish(temporary) {
@@ -136,8 +180,13 @@ function commit(base, temporary, path, append) {
     }
     const joined = await openTemporary(base);
     try {
-      await pour(await (await directory.getFileHandle(name)).getFile(), joined);
-      await pour(await temporary.handle.getFile(), joined);
+      if (syncCopy) {
+        await pourHandle(await directory.getFileHandle(name), joined);
+        await pourHandle(temporary.handle, joined);
+      } else {
+        await pour(await (await directory.getFileHandle(name)).getFile(), joined);
+        await pour(await temporary.handle.getFile(), joined);
+      }
       await finish(joined);
       await joined.handle.move(directory, name);
     } catch (error) {
@@ -169,7 +218,8 @@ function writerOf(id) {
 }
 
 const operations = {
-  put: (m) => whole(m.base, m.path, m.append, (t) => writeAll(t, new Uint8Array(m.data))),
+  gc: () => { if (typeof gc === 'function') gc(); },
+  put: async (m) => { await whole(m.base, m.path, m.append, (t) => writeData(t, m)); return m.back ? m.data : undefined; },
   async copy(m) {
     if (m.from.length === 0) throw failure('notFound');
     const directory = await directoryAt(m.from.slice(0, -1));
@@ -177,14 +227,14 @@ const operations = {
     try { source = await directory.getFileHandle(m.from[m.from.length - 1]); }
     catch (error) { throw failure(error.name === 'TypeMismatchError' ? 'isDirectory' : 'notFound'); }
     const file = await source.getFile();
-    await whole(m.base, m.path, false, (t) => pour(file, t));
+    await whole(m.base, m.path, false, (t) => syncCopy ? locked(m.from, () => pourHandle(source, t)) : pour(file, t));
   },
   async open(m) {
     const temporary = await openTemporary(m.base);
     writers.set(temporary.name, temporary);
     return temporary.name;
   },
-  write: (m) => writeAll(writerOf(m.writer), new Uint8Array(m.data)),
+  write: (m) => { writeData(writerOf(m.writer), m); return m.back ? m.data : undefined; },
   async commit(m) {
     const temporary = writerOf(m.writer);
     writers.delete(m.writer);
@@ -205,8 +255,12 @@ const operations = {
 
 onmessage = async ({ data }) => {
   if (data.abandonedAfter !== undefined) abandonedAfter = data.abandonedAfter;
+  if (data.expByob) byobCopy = true;
+  if (data.expSync) syncCopy = true;
+  if (data.expGc && !collecting) collecting = setInterval(() => gc(), 20);
   try {
-    postMessage({ id: data.id, value: await operations[data.op](data) });
+    const value = await operations[data.op](data);
+    postMessage({ id: data.id, value }, value instanceof ArrayBuffer ? [value] : []);
   } catch (error) {
     const { found = null, name, message } = error;
     postMessage({ id: data.id, error: { found, name, message } });
@@ -334,11 +388,22 @@ class OpfsWriterWorker {
     String message,
     Map<String, JSAny?> fields, [
     Uint8List? data,
+    List<Uint8List>? parts,
+    JSObject? recycled,
   ]) async {
     final id = _nextId++;
     final request = JSObject()
       ..setProperty('id'.toJS, id.toJS)
       ..setProperty('op'.toJS, operation.toJS)
+      ..setProperty('expGc'.toJS, const bool.fromEnvironment('EXP_GC').toJS)
+      ..setProperty(
+        'expByob'.toJS,
+        const bool.fromEnvironment('EXP_BYOB_COPY').toJS,
+      )
+      ..setProperty(
+        'expSync'.toJS,
+        const bool.fromEnvironment('EXP_SYNC_COPY').toJS,
+      )
       ..setProperty('abandonedAfter'.toJS, abandonedAfter.inMilliseconds.toJS);
     fields.forEach((name, value) => request.setProperty(name.toJS, value));
     final transfer = <JSObject>[];
@@ -352,6 +417,24 @@ class OpfsWriterWorker {
               .getProperty<JSObject>('buffer'.toJS);
       request.setProperty('data'.toJS, buffer);
       transfer.add(buffer);
+    }
+    if (parts != null) {
+      final buffers = <JSObject>[
+        for (final part in parts)
+          ((part.offsetInBytes == 0 &&
+                              part.lengthInBytes == part.buffer.lengthInBytes
+                          ? part
+                          : Uint8List.fromList(part))
+                      .toJS
+                  as JSObject)
+              .getProperty<JSObject>('buffer'.toJS),
+      ];
+      request.setProperty('data'.toJS, buffers.toJS);
+      transfer.addAll(buffers);
+    }
+    if (recycled != null) {
+      request.setProperty('data'.toJS, recycled);
+      transfer.add(recycled);
     }
     final done = _pending[id] = Completer<JSAny?>();
     try {
@@ -395,6 +478,61 @@ class OpfsWriterWorker {
       'append': append.toJS,
     }, data);
   }
+
+  Future<void> writeParts(String writer, List<Uint8List> parts, String path) =>
+      _call(
+        'write',
+        path,
+        'Write failed',
+        {'writer': writer.toJS},
+        null,
+        parts,
+      );
+
+  Future<JSObject> writePooled(
+    String writer,
+    JSObject buffer,
+    int length,
+    String path,
+  ) async =>
+      (await _call(
+            'write',
+            path,
+            'Write failed',
+            {'writer': writer.toJS, 'length': length.toJS, 'back': true.toJS},
+            null,
+            null,
+            buffer,
+          ))!
+          as JSObject;
+
+  Future<JSObject> putPooled(
+    List<String> base,
+    List<String> target,
+    JSObject buffer,
+    int length,
+    String path, {
+    required bool append,
+  }) async =>
+      (await _call(
+            'put',
+            path,
+            'Write failed',
+            {
+              'base': _segments(base),
+              'path': _segments(target),
+              'append': append.toJS,
+              'length': length.toJS,
+              'back': true.toJS,
+            },
+            null,
+            null,
+            buffer,
+          ))!
+          as JSObject;
+
+  /// Experiment: collects the worker's garbage now.
+  Future<void> collect() => _call('gc', '/', 'gc', {});
 
   /// Replaces the file at [target] by a copy of the one at [from].
   Future<void> copy(

@@ -60,6 +60,13 @@ class MemorySink implements FileStreamSink {
     _length = 0;
   }
 
+  /// Experiment: the chunks as added, not merged.
+  List<Uint8List> takeChunks() {
+    final chunks = List.of(_chunks);
+    _clearContent();
+    return chunks;
+  }
+
   /// The bytes added and not taken, removed from the sink.
   Uint8List takeContent() {
     var bytes = content;

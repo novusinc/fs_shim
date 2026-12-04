@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:fs_shim/fs_opfs_web.dart';
+
 import 'shim.dart';
 
 const kib = 1024;
@@ -184,9 +185,9 @@ void main() {
       (d, r) async {
         var file = f(d, 'a');
         for (var i = 0; i < times; i++) {
-          file =
-              await file.rename(f(d, file.path.endsWith('a') ? 'b' : 'a').path)
-                  as File;
+          file = await file.rename(
+            f(d, file.path.endsWith('a') ? 'b' : 'a').path,
+          ) as File;
         }
       },
       prepare: (d) => f(d, 'a').writeAsBytes(bytes(size)),
