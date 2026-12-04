@@ -7,6 +7,8 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
   its path (Safari 15.2 and 15.3 have no Web Locks: within a page only)
 * `openWrite` writes as bytes are added (`addStream` holds its source back), `openRead` gives a file or range of up to 16 MiB
   in one piece and a longer one in 1 MiB pieces, and `copy`, append and `rename` hold no file in memory
+* The worker keeps at most 64 files' synchronous access handles open (Safari allows about 250), putting aside those of
+  streams between two pieces, so any number of files can be written at once
 * `createWritable` is not used in the origin private file system: Safari keeps a copy on disk of every file written with it.
   Writing works from Safari 15.2 (26 before)
 * Needs a dedicated worker started from a `blob:` URL: writing fails in a service worker, or under a content security policy

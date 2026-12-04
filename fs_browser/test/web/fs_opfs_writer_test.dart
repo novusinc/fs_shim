@@ -569,6 +569,152 @@ void main() {
     });
   });
 
+  group('handles', () {
+    setUp(() {
+      final before = OpfsWriterWorker.handleLimit;
+      addTearDown(() => OpfsWriterWorker.handleLimit = before);
+    });
+
+    /// The names of the temporary file locks held.
+    Future<List<String>> temporaryLocks() async {
+      final snapshot = await web.window.navigator.locks.query().toDart;
+      return [
+        for (final lock in snapshot.held.toDart)
+          if (lock.name.startsWith('fs_shim_temporary:')) lock.name,
+      ];
+    }
+
+    test(
+      'are never more than the limit, however many files are written',
+      () async {
+        OpfsWriterWorker.handleLimit = 4;
+        await OpfsWriterWorker.instance.mostOpenHandles();
+
+        await Future.wait([
+          for (var i = 0; i < 100; i++)
+            file('$i').writeAsBytes(pattern(100, i)),
+        ]);
+        // Streamed files given more in turn: put aside, and opened again where they were.
+        final sinks = [for (var i = 0; i < 20; i++) file('s$i').openWrite()];
+        for (var round = 0; round < 3; round++) {
+          for (final (i, sink) in sinks.indexed) {
+            sink.add(pattern(100 * 1024, i + round));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        await Future.wait([for (final sink in sinks) sink.close()]);
+
+        expect(
+          await OpfsWriterWorker.instance.mostOpenHandles(),
+          inInclusiveRange(1, 4),
+        );
+        for (var i = 0; i < 100; i += 33) {
+          expect(await file('$i').readAsBytes(), pattern(100, i));
+        }
+        for (var i = 0; i < 20; i += 7) {
+          expect(
+            await file('s$i').readAsBytes(),
+            joined([for (var r = 0; r < 3; r++) pattern(100 * 1024, i + r)]),
+          );
+        }
+        expect(await temporaryLocks(), isEmpty);
+      },
+    );
+
+    test('of one let appends, copies and streams take turns', () async {
+      OpfsWriterWorker.handleLimit = 1;
+      final target = file('a');
+      await target.writeAsBytes(filled(10, 0));
+      final source = file('source');
+      await source.writeAsBytes(pattern(2 * _mib));
+
+      await Future.wait([
+        for (var i = 1; i <= 6; i++)
+          target.writeAsBytes(filled(10, i), mode: FileMode.append),
+        for (var i = 7; i <= 9; i++)
+          () async {
+            final sink = target.openWrite(mode: FileMode.append)
+              ..add(filled(_written, i));
+            await sink.close();
+          }(),
+        for (var i = 0; i < 4; i++) source.copy(file('copy$i').path),
+      ]);
+
+      expect((await target.readAsBytes()).length, 70 + 3 * _written);
+      expect(await file('copy3').readAsBytes(), pattern(2 * _mib));
+    });
+
+    test(
+      'of one let streams opened at once go on while both stay open',
+      () async {
+        OpfsWriterWorker.handleLimit = 1;
+        final sinks = [
+          for (var i = 1; i <= 3; i++)
+            file('s$i').openWrite()..add(filled(_written, i)),
+        ];
+        // None closes before all of them have written.
+        await Future.wait([for (final sink in sinks) sink.flush()]);
+        await Future.wait([for (final sink in sinks) sink.close()]);
+
+        expect(await file('s3').readAsBytes(), filled(_written, 3));
+      },
+    );
+
+    test('put aside keep their file by a lock until it is in place', () async {
+      OpfsWriterWorker.handleLimit = 1;
+      final first = file('first').openWrite()..add(filled(_written, 1));
+      await first.flush();
+      final second = file('second').openWrite()..add(filled(_written, 2));
+      await second.flush();
+
+      expect(await temporaryLocks(), isNotEmpty);
+
+      await first.close();
+      await second.close();
+      expect(await temporaryLocks(), isEmpty);
+      expect(await file('first').readAsBytes(), filled(_written, 1));
+      expect(await file('second').readAsBytes(), filled(_written, 2));
+    });
+
+    test(
+      'put aside, in another page, keep their file from the sweep',
+      () async {
+        final (own, _, ownName) = await ownRoot();
+        File at(String name) =>
+            own.file(own.path.join(own.path.separator, name));
+        final sink = at('a').openWrite()..add(filled(_written, 1));
+        await sink.flush();
+        OpfsWriterWorker.instance.stopForTest();
+        await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
+        final left = (await temporaryFiles(own)).single;
+
+        // Held as a writer of another page holds a file it put aside.
+        final release = Completer<JSAny?>();
+        final holding = web.window.navigator.locks
+            .request(
+              opfsTemporaryLockName([ownName], own.path.basename(left)),
+              ((web.Lock? _) => release.future.toJS).toJS,
+            )
+            .toDart;
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        final before = OpfsWriterWorker.abandonedAfter;
+        addTearDown(() => OpfsWriterWorker.abandonedAfter = before);
+        OpfsWriterWorker.abandonedAfter = const Duration(seconds: 1);
+        await at('b').writeAsString('b');
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect(await temporaryFiles(own), contains(left));
+
+        release.complete(null);
+        await holding;
+        OpfsWriterWorker.instance.stopForTest();
+        await at('c').writeAsString('c');
+        while ((await temporaryFiles(own)).contains(left)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      },
+    );
+  });
+
   group('the writer worker', () {
     test(
       'once stopped fails what it was writing, and the next write starts another',

@@ -23,6 +23,11 @@ const opfsTemporaryDirectoryName = '.fs_shim_tmp';
 /// The Web Lock of the file at [segments] from the root of the origin private file system.
 String opfsLockName(List<String> segments) => 'fs_shim:${segments.join('/')}';
 
+/// The Web Lock of the temporary file [name] of the file system rooted at [base], held
+/// while its handle is put aside.
+String opfsTemporaryLockName(List<String> base, String name) =>
+    'fs_shim_temporary:${[...base, name].join('/')}';
+
 const _source = r'''
 const TEMPORARY = '.fs_shim_tmp';
 const writers = new Map();
@@ -31,6 +36,13 @@ let abandonedAfter = 24 * 60 * 60 * 1000;
 const swept = new Set();
 const queues = new Map();
 let counter = 0;
+// How many synchronous access handles may be open at once: Safari allows about 250 in a
+// page's process, which the page's own code shares.
+let handleLimit = 64;
+let openHandles = 0;
+let mostOpen = 0;
+const waiting = []; // for a handle to close, or to rest
+const resting = new Set(); // streamed files whose handle is open between two pieces
 
 // What the worker found at a path. Not `code`: every DOMException has a numeric one.
 const failure = (found) => Object.assign(new Error(found), { found });
@@ -69,27 +81,98 @@ function locked(path, body) {
   return next;
 }
 
-// Removes what a page that closed in the middle of a write left. One being written is held.
-// (Firefox dates a file never opened from its first reading, so one left that early, empty,
-// goes at a later sweep.)
-async function sweep(folder) {
+const temporaryLock = (base, name) => 'fs_shim_temporary:' + [...base, name].join('/');
+
+// Removes what a page that closed in the middle of a write left. One being written is held:
+// by its handle, or by its lock while the handle is put aside. (Firefox dates a file never
+// opened from its first reading, so one left that early, empty, goes at a later sweep.)
+async function sweep(folder, base) {
   for await (const [name, handle] of folder.entries()) {
-    try {
+    const remove = async () => {
       if (Date.now() - (await handle.getFile()).lastModified > abandonedAfter) await folder.removeEntry(name);
+    };
+    try {
+      if (!navigator.locks) await remove();
+      else await navigator.locks.request(temporaryLock(base, name), { ifAvailable: true }, (lock) => lock && remove());
     } catch (_) {}
   }
+}
+
+// Holds the lock [key] until what is returned is called.
+function keep(key) {
+  if (!navigator.locks) return Promise.resolve(() => {});
+  return new Promise((held) => navigator.locks.request(key, () => new Promise(held)));
+}
+
+// A handle closed, or one that can be put aside: whoever waits for a handle looks again.
+const lookAgain = () => waiting.shift()?.();
+
+async function closeHandle(temporary) {
+  const access = temporary.access;
+  temporary.access = null;
+  try {
+    await access.close();
+  } finally {
+    openHandles--;
+    lookAgain();
+  }
+}
+
+// Opens the handle of [temporary] once fewer than the limit are open, putting aside the
+// handle of a resting file where there is one.
+async function openHandle(temporary) {
+  while (openHandles >= handleLimit) {
+    const [idle] = resting;
+    if (idle) await putAside(idle);
+    else await new Promise((resolve) => waiting.push(resolve));
+  }
+  mostOpen = Math.max(mostOpen, ++openHandles);
+  try {
+    temporary.access = await temporary.handle.createSyncAccessHandle();
+  } catch (error) {
+    openHandles--;
+    lookAgain();
+    throw error;
+  }
+}
+
+function putAside(temporary) {
+  resting.delete(temporary);
+  temporary.leaving = (async () => {
+    temporary.letGo = await keep(temporary.lock);
+    try { await closeHandle(temporary); } catch (error) { temporary.broken = error; }
+    temporary.leaving = null;
+  })();
+  return temporary.leaving;
+}
+
+// The streamed file with its handle open, for a piece of it to be written.
+async function wake(temporary) {
+  if (temporary.leaving) await temporary.leaving;
+  resting.delete(temporary);
+  if (temporary.broken) throw temporary.broken;
+  if (temporary.access) return;
+  await openHandle(temporary);
+  temporary.letGo();
+  temporary.letGo = null;
+}
+
+function rest(temporary) {
+  resting.add(temporary);
+  lookAgain();
 }
 
 async function openTemporary(base) {
   const folder = await (await directoryAt(base)).getDirectoryHandle(TEMPORARY, { create: true });
   if (!swept.has(base.join('/'))) {
     swept.add(base.join('/'));
-    sweep(folder).catch(() => {});
+    sweep(folder, base).catch(() => {});
   }
   const name = `${Date.now().toString(36)}_${++counter}_${Math.floor(Math.random() * 1e9).toString(36)}`;
   const handle = await folder.getFileHandle(name, { create: true });
-  const access = await handle.createSyncAccessHandle();
-  return { folder, name, handle, access, at: 0 };
+  const temporary = { folder, name, handle, lock: temporaryLock(base, name), access: null, at: 0 };
+  await openHandle(temporary);
+  return temporary;
 }
 
 function writeAll(temporary, bytes) {
@@ -115,15 +198,24 @@ async function pour(file, temporary) {
   if (total !== file.size) throw new DOMException('The file changed while it was being read', 'NotReadableError');
 }
 
+// Closes the file's handle, where it is open: nothing more is written to it.
 async function finish(temporary) {
-  const access = temporary.access;
-  temporary.access = null;
-  await access.close();
+  if (temporary.leaving) await temporary.leaving;
+  resting.delete(temporary);
+  if (temporary.broken) throw temporary.broken;
+  if (temporary.access) await closeHandle(temporary);
+}
+
+// Lets go of the lock of a file that was put aside, once it is in its place or gone.
+function done(temporary) {
+  temporary.letGo?.();
+  temporary.letGo = null;
 }
 
 async function discard(temporary) {
-  try { if (temporary.access) await finish(temporary); } catch (_) {}
+  try { await finish(temporary); } catch (_) {}
   try { await temporary.folder.removeEntry(temporary.name); } catch (_) {}
+  done(temporary);
 }
 
 // Puts the closed temporary file in the target's place, or adds it to the target's end.
@@ -182,19 +274,32 @@ const operations = {
   async open(m) {
     const temporary = await openTemporary(m.base);
     writers.set(temporary.name, temporary);
+    rest(temporary);
     return temporary.name;
   },
-  write: (m) => writeAll(writerOf(m.writer), new Uint8Array(m.data)),
+  async write(m) {
+    const temporary = writerOf(m.writer);
+    await wake(temporary);
+    try { writeAll(temporary, new Uint8Array(m.data)); }
+    finally { rest(temporary); }
+  },
   async commit(m) {
     const temporary = writerOf(m.writer);
     writers.delete(m.writer);
     try {
       await finish(temporary);
       await commit(m.base, temporary, m.path, m.append);
+      done(temporary);
     } catch (error) {
       await discard(temporary);
       throw error;
     }
+  },
+  // For tests: the most handles open at once since the last time it was asked.
+  mostOpen() {
+    const most = mostOpen;
+    mostOpen = openHandles;
+    return most;
   },
   async abort(m) {
     const temporary = writers.get(m.writer);
@@ -205,6 +310,7 @@ const operations = {
 
 onmessage = async ({ data }) => {
   if (data.abandonedAfter !== undefined) abandonedAfter = data.abandonedAfter;
+  if (data.handleLimit !== undefined) handleLimit = data.handleLimit;
   try {
     postMessage({ id: data.id, value: await operations[data.op](data) });
   } catch (error) {
@@ -284,6 +390,16 @@ class OpfsWriterWorker {
   @visibleForTesting
   static Duration abandonedAfter = const Duration(days: 1);
 
+  /// How many synchronous access handles the worker may have open at once.
+  @visibleForTesting
+  static int handleLimit = 64;
+
+  /// The most handles the worker had open at once since this was last asked.
+  @visibleForTesting
+  Future<int> mostOpenHandles() async =>
+      ((await _call('mostOpen', '/', 'Write failed', {})) as JSNumber)
+          .toDartInt;
+
   _Worker? _worker;
   var _nextId = 0;
   final _pending = <int, Completer<JSAny?>>{};
@@ -339,7 +455,8 @@ class OpfsWriterWorker {
     final request = JSObject()
       ..setProperty('id'.toJS, id.toJS)
       ..setProperty('op'.toJS, operation.toJS)
-      ..setProperty('abandonedAfter'.toJS, abandonedAfter.inMilliseconds.toJS);
+      ..setProperty('abandonedAfter'.toJS, abandonedAfter.inMilliseconds.toJS)
+      ..setProperty('handleLimit'.toJS, handleLimit.toJS);
     fields.forEach((name, value) => request.setProperty(name.toJS, value));
     final transfer = <JSObject>[];
     if (data != null) {
