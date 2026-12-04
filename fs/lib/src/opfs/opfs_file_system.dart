@@ -2,6 +2,7 @@
 
 library;
 
+import 'dart:collection';
 import 'dart:js_interop';
 import 'dart:typed_data';
 
@@ -21,6 +22,7 @@ import 'opfs_file_system_exception.dart';
 import 'opfs_fs.dart';
 import 'opfs_interop.dart';
 import 'opfs_locks.dart';
+import 'opfs_write_buffer.dart';
 import 'opfs_writer_worker.dart';
 
 /// OPFS file system implementation.
@@ -702,6 +704,12 @@ class OpfsWriteStreamSink extends MemorySink {
   final fs.File _file;
   final fs.FileMode _mode;
 
+  /// The buffers filled and not handed to the worker yet, oldest first, and the one being
+  /// filled. What was added since is kept as [MemorySink] keeps it.
+  final _filled = Queue<OpfsWriteBuffer>();
+  OpfsWriteBuffer? _filling;
+  var _buffered = 0;
+
   List<String>? _base;
   String? _writer;
   Future<void> _writes = Future<void>.value();
@@ -712,13 +720,39 @@ class OpfsWriteStreamSink extends MemorySink {
   (Object, StackTrace)? _failure;
   Future<void>? _closed;
 
+  /// Bytes added and not handed to the worker.
+  int get _waiting => _buffered + contentLength;
+
   @override
   void add(List<int> data) {
     // Once a write has failed nothing more is written, so nothing more is kept: close
     // reports the failure.
-    if (_failure != null) return;
-    super.add(data);
+    if (_failure != null || data.isEmpty) return;
+    // A buffer is taken once enough waits to be handed over, and only where the worker
+    // writes: a file open for a few bytes keeps just those.
+    if (_filling == null &&
+        (_base == null || _waiting + data.length < minimumWrite)) {
+      super.add(data);
+    } else {
+      if (contentLength > 0) _buffer(takeContent());
+      _buffer(asUint8List(data));
+    }
     _pump();
+  }
+
+  /// Copies [bytes] into buffers, after what is in them.
+  void _buffer(Uint8List bytes) {
+    var at = 0;
+    while (at < bytes.length) {
+      final buffer = _filling ??= OpfsWriteBuffer.take();
+      final count = buffer.fill(bytes, at);
+      at += count;
+      _buffered += count;
+      if (buffer.isFull) {
+        _filled.add(buffer);
+        _filling = null;
+      }
+    }
   }
 
   void _pump() {
@@ -726,7 +760,7 @@ class OpfsWriteStreamSink extends MemorySink {
         _busy ||
         _failure != null ||
         _closed != null ||
-        contentLength < minimumWrite) {
+        _waiting < minimumWrite) {
       return;
     }
     _busy = true;
@@ -735,7 +769,7 @@ class OpfsWriteStreamSink extends MemorySink {
           (_) {},
           onError: (Object e, StackTrace s) {
             _failure = (e, s);
-            takeContent();
+            _discard();
           },
         )
         .whenComplete(() {
@@ -750,14 +784,53 @@ class OpfsWriteStreamSink extends MemorySink {
       _keptInMemory = true;
       return;
     }
+    final writer = _writer ??= await OpfsWriterWorker.instance.open(
+      base,
+      _file.path,
+    );
+    await _handOver(writer);
+  }
+
+  /// Hands [writer] all that waits, oldest first.
+  Future<void> _handOver(String writer) async {
     final worker = OpfsWriterWorker.instance;
-    final writer = _writer ??= await worker.open(base, _file.path);
-    while (contentLength > 0) {
-      final bytes = takeContent();
-      _inFlight = bytes.length;
-      await worker.write(writer, bytes, _file.path);
+    while (_waiting > 0) {
+      final OpfsWriteBuffer? buffer;
+      if (_filled.isNotEmpty) {
+        buffer = _filled.removeFirst();
+      } else {
+        buffer = _filling;
+        _filling = null;
+      }
+      if (buffer == null) {
+        final bytes = takeContent();
+        _inFlight = bytes.length;
+        await worker.write(writer, bytes, _file.path);
+      } else {
+        _buffered -= buffer.length;
+        _inFlight = buffer.length;
+        OpfsWriteBuffer.give(
+          await worker.writeBuffer(
+            writer,
+            buffer.data,
+            buffer.length,
+            _file.path,
+          ),
+        );
+      }
       _inFlight = 0;
     }
+  }
+
+  /// Lets go of all that waits: nothing more of it is written.
+  void _discard() {
+    takeContent();
+    for (final buffer in [..._filled, ?_filling]) {
+      OpfsWriteBuffer.give(buffer.data);
+    }
+    _filled.clear();
+    _filling = null;
+    _buffered = 0;
   }
 
   Future<void> _drained() async {
@@ -766,7 +839,7 @@ class OpfsWriteStreamSink extends MemorySink {
     }
   }
 
-  bool get _full => !_keptInMemory && contentLength + _inFlight > highWater;
+  bool get _full => !_keptInMemory && _waiting + _inFlight > highWater;
 
   @override
   Future<void> flush() async {
@@ -787,6 +860,8 @@ class OpfsWriteStreamSink extends MemorySink {
   @override
   Future close() => _closed ??= super.close().whenComplete(() async {
     await _drained();
+    // Anything left was given up.
+    _discard();
     final writer = _writer;
     if (writer != null && !_committed) {
       try {
@@ -814,12 +889,9 @@ class OpfsWriteStreamSink extends MemorySink {
       await _fs.writeOwnedBytes(base, _file.path, takeContent(), _mode);
       return;
     }
-    final worker = OpfsWriterWorker.instance;
-    if (contentLength > 0) {
-      await worker.write(writer, takeContent(), _file.path);
-    }
+    await _handOver(writer);
     _committed = true;
-    await worker.commit(
+    await OpfsWriterWorker.instance.commit(
       writer,
       base,
       [...base, ...opfsPathSegments(_file.path)],

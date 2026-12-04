@@ -9,11 +9,12 @@ The runner drives the browsers of a Mac.
 From any folder, with `DART` naming the `dart` to use (default: the one on the path):
 
 ```sh
-fs_browser/tool/harness/build.sh <out folder> [dart compile flags]
+fs_browser/tool/harness/build.sh <out folder> [--wasm] [dart compile flags]
 ```
 
 Each `main_*.dart` becomes a page in `<out folder>/<name>`. `-DBIG_MIB=32` sets the size of the largest benchmark rows (256 by
-default), `-DMEMORY_MIB=1024` that of the memory page (256). `-DONLY='part of a name;another'` and `-DROUNDS=15` measure
+default), `-DMEMORY_MIB=1024` that of the memory page (256), `-DCHUNK_KIB=32` the size of the chunks it writes (256),
+`-DSINKS=1000` the files the `many` page holds open (4,000) and `-DROUNDS=100` the rounds of the `stress` page (300). `-DONLY='part of a name;another'` and `-DROUNDS=15` measure
 some benchmark rows again, with more rounds. To compare with another version, copy this folder into a checkout
 of it and build there.
 
@@ -29,7 +30,9 @@ python3 fs_browser/tool/harness/run.py <chrome|firefox|safari> <out folder>/<nam
 | `race`, `hard`, `readrace`, `whole` | calls that failed, and wrong results, when writers and readers of one file collide |
 | `tabs` | the same for two page contexts writing one file |
 | `bench` | `BENCH \| operation \| median milliseconds` |
-| `memory` | marks phases; in Chrome the runner reports the renderer's peak memory in each |
+| `memory` | marks phases; the runner reports the peak memory footprint of each over a baseline taken just before it |
+| `many` | the same for thousands of files open at once, a few bytes given to each |
+| `stress` | many writes at once in pieces of every size, some given up, the worker stopped now and then: `ERROR` and `STALL` lines for anything wrong |
 
 ## What the runner keeps clean
 

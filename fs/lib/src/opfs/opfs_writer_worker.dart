@@ -260,6 +260,14 @@ function writerOf(id) {
   return temporary;
 }
 
+// Adds a piece to a streamed file.
+async function writePiece(id, bytes) {
+  const temporary = writerOf(id);
+  await wake(temporary);
+  try { writeAll(temporary, bytes); }
+  finally { rest(temporary); }
+}
+
 const operations = {
   put: (m) => whole(m.base, m.path, m.append, (t) => writeAll(t, new Uint8Array(m.data))),
   async copy(m) {
@@ -277,11 +285,11 @@ const operations = {
     rest(temporary);
     return temporary.name;
   },
-  async write(m) {
-    const temporary = writerOf(m.writer);
-    await wake(temporary);
-    try { writeAll(temporary, new Uint8Array(m.data)); }
-    finally { rest(temporary); }
+  write: (m) => writePiece(m.writer, new Uint8Array(m.data)),
+  // The first `length` bytes of a buffer, which goes back to the page.
+  async writeBuffer(m) {
+    await writePiece(m.writer, new Uint8Array(m.data, 0, m.length));
+    return m.data;
   },
   async commit(m) {
     const temporary = writerOf(m.writer);
@@ -312,7 +320,8 @@ onmessage = async ({ data }) => {
   if (data.abandonedAfter !== undefined) abandonedAfter = data.abandonedAfter;
   if (data.handleLimit !== undefined) handleLimit = data.handleLimit;
   try {
-    postMessage({ id: data.id, value: await operations[data.op](data) });
+    const value = await operations[data.op](data);
+    postMessage({ id: data.id, value }, value instanceof ArrayBuffer ? [value] : []);
   } catch (error) {
     const { found = null, name, message } = error;
     postMessage({ id: data.id, error: { found, name, message } });
@@ -442,14 +451,24 @@ class OpfsWriterWorker {
   @visibleForTesting
   void stopForTest() => _lose();
 
-  /// Sends [operation] and waits for its answer. [data] is handed over, not copied: the
-  /// caller gives the list up. [message] names the call in errors, [path] its file.
+  /// The buffer of [data], to hand over: a view into a larger buffer is copied out first,
+  /// since the whole buffer goes.
+  static JSArrayBuffer _bufferOf(Uint8List data) {
+    final whole =
+        data.offsetInBytes == 0 &&
+        data.lengthInBytes == data.buffer.lengthInBytes;
+    return ((whole ? data : Uint8List.fromList(data)).toJS as JSObject)
+        .getProperty<JSArrayBuffer>('buffer'.toJS);
+  }
+
+  /// Sends [operation] and waits for its answer. [data] is handed over, not copied.
+  /// [message] names the call in errors, [path] its file.
   Future<JSAny?> _call(
     String operation,
     String path,
     String message,
     Map<String, JSAny?> fields, [
-    Uint8List? data,
+    JSArrayBuffer? data,
   ]) async {
     final id = _nextId++;
     final request = JSObject()
@@ -460,15 +479,8 @@ class OpfsWriterWorker {
     fields.forEach((name, value) => request.setProperty(name.toJS, value));
     final transfer = <JSObject>[];
     if (data != null) {
-      // A view into a larger buffer is copied out: the whole buffer is handed over.
-      final whole =
-          data.offsetInBytes == 0 &&
-          data.lengthInBytes == data.buffer.lengthInBytes;
-      final buffer =
-          ((whole ? data : Uint8List.fromList(data)).toJS as JSObject)
-              .getProperty<JSObject>('buffer'.toJS);
-      request.setProperty('data'.toJS, buffer);
-      transfer.add(buffer);
+      request.setProperty('data'.toJS, data);
+      transfer.add(data);
     }
     final done = _pending[id] = Completer<JSAny?>();
     try {
@@ -510,7 +522,7 @@ class OpfsWriterWorker {
       'base': _segments(base),
       'path': _segments(target),
       'append': append.toJS,
-    }, data);
+    }, _bufferOf(data));
   }
 
   /// Replaces the file at [target] by a copy of the one at [from].
@@ -532,8 +544,27 @@ class OpfsWriterWorker {
           .toDart;
 
   /// Adds [data], handed over, to [writer]'s file.
-  Future<void> write(String writer, Uint8List data, String path) =>
-      _call('write', path, 'Write failed', {'writer': writer.toJS}, data);
+  Future<void> write(String writer, Uint8List data, String path) => _call(
+    'write',
+    path,
+    'Write failed',
+    {'writer': writer.toJS},
+    _bufferOf(data),
+  );
+
+  /// Adds the first [length] bytes of [buffer] to [writer]'s file; returns the buffer,
+  /// handed back.
+  Future<JSArrayBuffer> writeBuffer(
+    String writer,
+    JSArrayBuffer buffer,
+    int length,
+    String path,
+  ) async =>
+      (await _call('writeBuffer', path, 'Write failed', {
+            'writer': writer.toJS,
+            'length': length.toJS,
+          }, buffer))!
+          as JSArrayBuffer;
 
   /// Puts [writer]'s file in the place of [target], or adds it to the target with [append].
   Future<void> commit(

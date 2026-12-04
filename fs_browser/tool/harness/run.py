@@ -7,7 +7,7 @@ Chrome and Firefox run headless on a profile of their own, removed afterwards, w
 leave in the temporary folder. Safari is the person's own browser: the page closes its tab when
 told to, and `createWritable` is made to fail there, because Safari leaves a copy of every file
 written with it on disk."""
-import functools, http.server, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.parse
+import ctypes, functools, http.server, os, pathlib, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
 
 browser, folder, out = sys.argv[1], sys.argv[2], sys.argv[3]
 limit = int(sys.argv[4]) if len(sys.argv) > 4 else 420
@@ -47,6 +47,8 @@ def entries(path: pathlib.Path) -> set[str]:
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, '.mjs': 'text/javascript', '.wasm': 'application/wasm'}
+
     def log_message(self, *args: object) -> None:
         pass
 
@@ -88,14 +90,60 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
 
-samples: list[tuple[float, int]] = []
+# (time, KiB of the page processes, KiB of all processes)
+samples: list[tuple[float, int, int]] = []
+
+
+class Usage(ctypes.Structure):
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(f'f{i}', ctypes.c_uint64) for i in range(18)]
+
+
+LIBPROC = ctypes.CDLL('/usr/lib/libproc.dylib')
+
+
+def footprint(pid: int) -> int:
+    """The physical footprint of a process (what Activity Monitor shows), in KiB."""
+    usage = Usage()
+    return usage.f7 // 1024 if LIBPROC.proc_pid_rusage(pid, 2, ctypes.byref(usage)) == 0 else 0
+
+
+def processes() -> list[tuple[int, int, str]]:
+    listing = subprocess.run(['ps', '-axo', 'pid=,ppid=,command='], capture_output=True, text=True).stdout
+    rows = []
+    for line in listing.splitlines():
+        pid, ppid, command = line.split(None, 2)
+        rows.append((int(pid), int(ppid), command))
+    return rows
+
+
+# Safari's page processes before we opened a tab: the new ones are taken to be ours.
+safari_pages_before = {pid for pid, _, command in processes() if 'com.apple.WebKit.WebContent' in command}
+watched: tuple[float, list[tuple[int, bool]]] = (0.0, [])
+
+
+def watch() -> list[tuple[int, bool]]:
+    """The processes of the browser we measure, each with whether it holds pages."""
+    rows = processes()
+    if browser == 'safari':
+        return [(pid, 'WebContent' in command) for pid, _, command in rows
+                if ('com.apple.WebKit.WebContent' in command and pid not in safari_pages_before)
+                or 'com.apple.WebKit.Networking' in command or 'com.apple.WebKit.GPU' in command]
+    tree = {process.pid} if process else set()
+    grown = True
+    while grown:
+        more = {pid for pid, ppid, _ in rows if ppid in tree} - tree
+        grown = bool(more)
+        tree |= more
+    return [(pid, '--type=renderer' in command or command.endswith(' tab'))
+            for pid, _, command in rows if pid in tree]
 
 
 def sample() -> None:
-    """The resident memory of the renderers of our Chrome, in KiB."""
-    listing = subprocess.run(['ps', '-axo', 'rss=,command='], capture_output=True, text=True).stdout
-    total = sum(int(line.split(None, 1)[0]) for line in listing.splitlines() if profile in line and '--type=renderer' in line)
-    samples.append((time.time(), total))
+    global watched
+    if time.time() - watched[0] > 0.5:
+        watched = (time.time(), watch())
+    sizes = [(footprint(pid), page) for pid, page in watched[1]]
+    samples.append((time.time(), sum(k for k, page in sizes if page), sum(k for k, _ in sizes)))
 
 
 users_own = browser != 'safari' and running('Google Chrome' if browser == 'chrome' else 'firefox')
@@ -107,14 +155,21 @@ free_before = shutil.disk_usage('/System/Volumes/Data').free
 for number in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(number, lambda received, frame: sys.exit(128 + received))
 
-server = http.server.ThreadingHTTPServer(('localhost', 0), functools.partial(Handler, directory=folder))
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request: object, client_address: object) -> None:
+        # A browser drops its connections as it closes.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+server = Server(('localhost', 0), functools.partial(Handler, directory=folder))
 threading.Thread(target=server.serve_forever, daemon=True).start()
 url = f'http://localhost:{server.server_port}/index.html'
 profile = tempfile.mkdtemp(prefix='fs_harness_profile_')
 process, state = None, 'NOT finished in time'
 try:
     if browser == 'chrome':
-        process = subprocess.Popen(['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '--headless=new', '--no-first-run',
+        process = subprocess.Popen(['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '--headless=new', '--no-first-run', '--js-flags=--expose-gc',
                                     '--disable-features=IntensiveWakeUpThrottling,MacAppCodeSignClone', f'--user-data-dir={profile}', url],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif browser == 'firefox':
@@ -124,9 +179,9 @@ try:
         subprocess.run(['open', '-a', 'Safari', url], check=True)
     started = asked = time.monotonic()
     while time.monotonic() - started < limit:
-        if browser == 'chrome' and not finished.is_set():
+        if not finished.is_set():
             sample()
-        if finished.wait(0.05 if browser == 'chrome' else 1):
+        if finished.wait(0.01):
             state = 'finished'
             break
         if browser == 'safari' and time.monotonic() - asked > 60:
@@ -174,10 +229,12 @@ finally:
         notes.append(f'free disk down {spent:.1f} GB')
     open(out, 'w').write('\n'.join(lines) + '\n')
     print(f"{browser}: {len(lines)} lines, {state}" + ''.join(f'; {n}' for n in notes))
-    if marks and samples:
-        idle = max((kib for at, kib in samples if marks[0][0] - 1.5 <= at <= marks[0][0]), default=0)
-        previous = marks[0][0] + 1.5
-        for at, name in marks[1:]:
-            peak = max((kib for t, kib in samples if previous <= t <= at), default=idle)
-            print(f'  {name}: renderer peak {(peak - idle) / 1024:+.0f} MiB over idle')
-            previous = at + 1.5
+    before: dict[str, float] = {}
+    for at, name in marks:
+        if name.startswith('before '):
+            before[name[7:]] = at
+            continue
+        begun = before[name]
+        base = [statistics.median([s[i] for s in samples if begun - 0.6 <= s[0] <= begun] or [0]) for i in (1, 2)]
+        peak = [max([s[i] for s in samples if begun <= s[0] <= at + 0.1] or [0]) for i in (1, 2)]
+        print(f'  {name}: pages {(peak[0] - base[0]) / 1024:+.0f} MiB, all processes {(peak[1] - base[1]) / 1024:+.0f} MiB over before, {at - begun:.2f} s')

@@ -13,6 +13,7 @@ import 'dart:typed_data';
 import 'package:fs_shim/fs_opfs_web.dart';
 import 'package:fs_shim/src/opfs/opfs_file_system.dart';
 import 'package:fs_shim/src/opfs/opfs_fs.dart' show opfsPathSegments;
+import 'package:fs_shim/src/opfs/opfs_write_buffer.dart';
 import 'package:fs_shim/src/opfs/opfs_writer_worker.dart';
 import 'package:test/test.dart';
 import 'package:web/web.dart' as web;
@@ -127,6 +128,14 @@ void main() {
     return builder.takeBytes();
   }
 
+  /// Where [a] and [b] first differ (or the shorter ends); -1 if nowhere.
+  int firstDifference(Uint8List a, Uint8List b) {
+    for (var i = 0; i < a.length && i < b.length; i++) {
+      if (a[i] != b[i]) return i;
+    }
+    return a.length == b.length ? -1 : (a.length < b.length ? a : b).length;
+  }
+
   /// A file system rooted at a folder of the origin private file system of its own.
   Future<(FileSystem, web.FileSystemDirectoryHandle, String)> ownRoot() async {
     final name = unique();
@@ -190,6 +199,101 @@ void main() {
       expect(await target.readAsBytes(), [1, 2, 3, 9, 9, 9]);
     });
 
+    test('keeps what is added in order, whatever the sizes', () async {
+      const sizes = [
+        1, 100, 64 * 1024, 7, 3 * _mib, 32 * 1024, 32 * 1024, 1, _mib, //
+        63 * 1024, 2 * 1024, 5 * _mib, 3, _mib - 1, _mib + 1,
+      ];
+      final target = file('a');
+      final expected = BytesBuilder();
+      final sink = target.openWrite();
+      // One list, filled again before each add: the sink copies what it is given.
+      final source = Uint8List(5 * _mib);
+      for (var round = 0; round < 2; round++) {
+        for (final (i, size) in sizes.indexed) {
+          source.setRange(0, size, pattern(size, round * 31 + i));
+          final bytes = Uint8List.sublistView(source, 0, size);
+          expected.add(bytes);
+          sink.add(bytes);
+          if (i % 3 == 0) await sink.flush();
+          // Now and then the worker takes what waits.
+          if (i % 4 == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+        }
+      }
+      await sink.close();
+
+      expect(
+        firstDifference(await target.readAsBytes(), expected.takeBytes()),
+        -1,
+      );
+    });
+
+    test('of a long stream uses a few buffers again and again', () async {
+      final made = OpfsWriteBuffer.made;
+      final taken = OpfsWriteBuffer.taken;
+      Stream<Uint8List> source() async* {
+        for (var i = 0; i < 256; i++) {
+          yield pattern(256 * 1024, i);
+        }
+      }
+
+      final target = file('long');
+      final sink = target.openWrite();
+      await sink.addStream(source());
+      await sink.close();
+
+      expect(OpfsWriteBuffer.taken - taken, greaterThan(OpfsWriteBuffer.kept));
+      expect(
+        OpfsWriteBuffer.made - made,
+        lessThanOrEqualTo(OpfsWriteBuffer.kept),
+      );
+      final written = await target.readAsBytes();
+      expect(written.length, 64 * _mib);
+      for (final i in [0, 100, 255]) {
+        expect(
+          firstDifference(
+            Uint8List.sublistView(
+              written,
+              i * 256 * 1024,
+              (i + 1) * 256 * 1024,
+            ),
+            pattern(256 * 1024, i),
+          ),
+          -1,
+          reason: 'chunk $i',
+        );
+      }
+    });
+
+    test('given a few bytes takes no buffer, new or written before', () async {
+      // A file that has been writing, and is now given little.
+      final busy = file('busy').openWrite()..add(filled(_written, 1));
+      await busy.flush();
+      final taken = OpfsWriteBuffer.taken;
+      busy.add(pattern(1000, 1));
+      final sinks = [
+        for (var i = 0; i < 20; i++)
+          file('$i').openWrite()
+            ..add(pattern(1000, i))
+            ..add(pattern(1000, i)),
+      ];
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(OpfsWriteBuffer.taken, taken);
+
+      await Future.wait([busy.close(), for (final sink in sinks) sink.close()]);
+
+      expect(OpfsWriteBuffer.taken, taken);
+      expect(await file('7').readAsBytes(), [
+        ...pattern(1000, 7),
+        ...pattern(1000, 7),
+      ]);
+      final written = await file('busy').readAsBytes();
+      expect(written.length, _written + 1000);
+      expect(written.sublist(_written), pattern(1000, 1));
+    });
+
     test('keeps the bytes given to writeAsBytes', () async {
       final bytes = pattern(100);
       await file('a').writeAsBytes(bytes);
@@ -202,8 +306,11 @@ void main() {
       final created = file('created');
 
       for (final target in [existing, created]) {
-        for (final size in [3, 2 * _mib]) {
+        for (final size in [3, _written]) {
           final sink = target.openWrite();
+          sink.add(filled(size, 1));
+          await sink.flush();
+          // Into a buffer, where the worker has begun.
           sink.add(filled(size, 1));
           sink.addError(StateError('stop'));
           // Reported by close, never as unhandled, however long close is in coming.
@@ -507,8 +614,13 @@ void main() {
         final a = paged('a');
         await a.writeAsString('one');
         await a.writeAsString(' two', mode: FileMode.append);
-        final sink = paged('b').openWrite()..add(filled(2 * _mib, 1));
+        final taken = OpfsWriteBuffer.taken;
+        final sink = paged('b').openWrite()..add(filled(_mib, 1));
+        await sink.flush();
+        sink.add(filled(_mib, 1));
         await sink.close();
+        // Without the worker there is nothing to hand a buffer to.
+        expect(OpfsWriteBuffer.taken, taken);
         await paged('b').copy(paged('c').path);
         await paged('c').rename(paged('d').path);
       });
