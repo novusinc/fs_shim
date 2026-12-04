@@ -16,8 +16,10 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
   deleted before the stream is listened to fails with a `FileSystemException` (a browser error before); appends to one file at
   once are all kept (one was); a removal or rename during a write waits for it (it failed in Chrome and Firefox); a read of a
   file replaced meanwhile gives the old content (Safari could mix the two)
-* Slower: a small new file (about 0.5 ms more in Chrome, 2 ms in Firefox), many tiny `add`s (about a third) and, in Firefox,
-  reading very large files (about a quarter)
+* Faster: renaming, copying and reading the end of a large file, and writing a large stream (in Chrome)
+* Slower than 2.8.0: a small new file or its copy (under 1 ms more in Chrome, 2 to 3 ms in Firefox), many tiny `add`s (about
+  half as long again), reading about 1 MiB in Chrome (about 0.5 ms more) and, in Firefox, writing about 1 MiB in one `add`
+  (a few ms more) or appending to a large file through a sink (about a third longer)
 * Fixed, on memory, IndexedDB and OPFS: an error given to a sink with `addError` was also thrown unhandled when `close` was not
   called at once
 
