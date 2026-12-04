@@ -607,8 +607,12 @@ class FileSystemOpfsImpl extends Object
     await opfsWriteFileHandle(handle, content);
   }
 
-  /// How much of a file [openRead] gives at a time.
-  static const readPieceSize = 16 * 1024 * 1024;
+  /// The longest read [openRead] gives in one piece; a longer one comes in pieces of
+  /// [readPieceSize].
+  static const wholeReadLimit = 16 * 1024 * 1024;
+
+  /// The pieces of a longer read: small, so that little read memory waits to be collected.
+  static const readPieceSize = 1024 * 1024;
 
   Stream<Uint8List> openRead(fs.File file, int? start, int? end) async* {
     final handle = await existingFileHandle(file.path);
@@ -620,7 +624,10 @@ class FileSystemOpfsImpl extends Object
       from = range.start;
       to = range.end;
     }
-    yield* opfsReadPieces(blob, from, to, readPieceSize, file.path);
+    final pieceSize = to - from > wholeReadLimit
+        ? readPieceSize
+        : wholeReadLimit;
+    yield* opfsReadPieces(blob, from, to, pieceSize, file.path);
   }
 
   FileStreamSink openWrite(

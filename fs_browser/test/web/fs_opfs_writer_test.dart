@@ -400,22 +400,22 @@ void main() {
   });
 
   group('a read', () {
-    test('gives up to 16 MiB in one piece, and more in pieces', () async {
+    test('gives up to 16 MiB in one piece, and more in 1 MiB pieces', () async {
       final target = file('large');
-      await target.writeAsBytes(pattern(8 * _mib));
+      await target.writeAsBytes(pattern(16 * _mib));
       expect(await target.openRead().toList(), hasLength(1));
 
-      final bytes = pattern(20 * _mib);
+      final bytes = pattern(20 * _mib + 5);
       await target.writeAsBytes(bytes);
       final pieces = await target.openRead().toList();
-      expect(pieces.map((p) => p.length), [16 * _mib, 4 * _mib]);
+      expect(pieces.map((p) => p.length), [...List.filled(20, _mib), 5]);
       expect(joined(pieces), bytes);
 
-      const start = 17 * _mib + 7;
-      expect(
-        joined(await target.openRead(start, start + 100).toList()),
-        bytes.sublist(start, start + 100),
-      );
+      // A range of it of up to 16 MiB comes in one piece too.
+      const start = 3 * _mib + 7;
+      final range = await target.openRead(start, start + 16 * _mib).toList();
+      expect(range, hasLength(1));
+      expect(range.single, bytes.sublist(start, start + 16 * _mib));
       expect(await target.openRead(start, start).toList(), isEmpty);
       expect(await target.readAsBytes(), bytes);
     });

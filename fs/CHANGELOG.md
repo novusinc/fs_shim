@@ -5,14 +5,14 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
 * A write goes into a temporary file, in `.fs_shim_tmp` at the root of the file system (not listed), that is then moved into
   the file's place: a file only ever changes to whole content. Writers of one file take turns, across tabs, under a Web Lock on
   its path (Safari 15.2 and 15.3 have no Web Locks: within a page only)
-* `openWrite` writes as bytes are added (`addStream` holds its source back), `openRead` reads in pieces of at most 16 MiB, and
-  `copy`, append and `rename` hold no file in memory
+* `openWrite` writes as bytes are added (`addStream` holds its source back), `openRead` gives a file or range of up to 16 MiB
+  in one piece and a longer one in 1 MiB pieces, and `copy`, append and `rename` hold no file in memory
 * `createWritable` is not used in the origin private file system: Safari keeps a copy on disk of every file written with it.
   Writing works from Safari 15.2 (26 before)
 * Needs a dedicated worker started from a `blob:` URL: writing fails in a service worker, or under a content security policy
   that does not allow `blob:` workers (reading works)
 * Folders and files picked by the user are written from the page, as before
-* Changed: `openRead` of more than 16 MiB gives several pieces; a renamed file keeps its modified time (as io); reading a file
+* Changed: `openRead` of more than 16 MiB comes in 1 MiB pieces; a renamed file keeps its modified time (as io); reading a file
   deleted before the stream is listened to fails with a `FileSystemException` (a browser error before); appends to one file at
   once are all kept (one was); a removal or rename during a write waits for it (it failed in Chrome and Firefox); a read of a
   file replaced meanwhile gives the old content (Safari could mix the two)
