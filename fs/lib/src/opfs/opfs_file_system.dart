@@ -835,6 +835,12 @@ class OpfsWriteStreamSink extends MemorySink {
   }
 }
 
+@JS('Uint8Array')
+extension type _Target._(JSObject _) implements JSObject {
+  external factory _Target(JSObject buffer);
+  external void set(JSUint8Array source, int offset);
+}
+
 @JS('ArrayBuffer')
 extension type _Buffer._(JSObject _) implements JSObject {
   external factory _Buffer(int length);
@@ -880,6 +886,7 @@ class OpfsPooledSink extends MemorySink {
 
   @override
   void add(List<int> data) {
+    final bytes = data is Uint8List ? data : Uint8List.fromList(data);
     var offset = 0;
     while (offset < data.length) {
       if (_current == null) {
@@ -888,7 +895,11 @@ class OpfsPooledSink extends MemorySink {
       }
       final room = size - _used;
       final take = data.length - offset < room ? data.length - offset : room;
-      _view!.setRange(_used, _used + take, data, offset);
+      // Copied by JavaScript: copying into a JavaScript buffer element by element is slow in
+      // WebAssembly.
+      _Target(
+        _current!,
+      ).set(Uint8List.sublistView(bytes, offset, offset + take).toJS, _used);
       _used += take;
       offset += take;
       if (_used == size) _seal();

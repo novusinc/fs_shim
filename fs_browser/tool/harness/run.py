@@ -47,6 +47,8 @@ def entries(path: pathlib.Path) -> set[str]:
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, '.mjs': 'text/javascript', '.wasm': 'application/wasm'}
+
     def log_message(self, *args: object) -> None:
         pass
 
