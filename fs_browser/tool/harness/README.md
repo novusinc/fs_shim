@@ -31,6 +31,7 @@ python3 fs_browser/tool/harness/run.py <chrome|firefox|safari> <out folder>/<nam
 | `tabs` | the same for two page contexts writing one file |
 | `bench` | `BENCH \| operation \| median milliseconds` |
 | `memory` | marks phases; the runner reports the peak memory footprint of each over a baseline taken just before it |
+| `reread` | memory reading a large file in a page loaded after it was written, so nothing the writing left is counted |
 | `many` | the same for thousands of files open at once, a few bytes given to each |
 | `stress` | many writes at once in pieces of every size, some given up, the worker stopped now and then: `ERROR` and `STALL` lines for anything wrong |
 

@@ -48,6 +48,7 @@ Future<void> phase(
 
 void main() {
   test('memory', () async {
+    await report('SAMPLE');
     final fs = fileSystemOpfsWeb;
     final dir = fs.directory('/memory');
     await dir.create(recursive: true);

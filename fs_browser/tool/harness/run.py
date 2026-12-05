@@ -12,6 +12,8 @@ import ctypes, functools, http.server, os, pathlib, re, shutil, signal, statisti
 browser, folder, out = sys.argv[1], sys.argv[2], sys.argv[3]
 limit = int(sys.argv[4]) if len(sys.argv) > 4 else 420
 finished, lines = threading.Event(), []
+# Set by a page that wants its memory sampled: sampling costs enough to slow other pages.
+sampling = threading.Event()
 closing, asked, hidden = False, time.monotonic(), 0
 marks: list[tuple[float, str]] = []
 
@@ -69,6 +71,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             asked = time.monotonic()
             line = urllib.parse.parse_qs(self.path.split('?', 1)[1])['x'][0]
             lines.append(line)
+            if line == 'SAMPLE':
+                sampling.set()
             if line.startswith('MARK | '):
                 marks.append((time.time(), line[7:]))
             self.send_response(204)
@@ -116,9 +120,10 @@ def processes() -> list[tuple[int, int, str]]:
     return rows
 
 
-# Safari's page processes before we opened a tab: the new ones are taken to be ours.
-safari_pages_before = {pid for pid, _, command in processes() if 'com.apple.WebKit.WebContent' in command}
 watched: tuple[float, list[tuple[int, bool]]] = (0.0, [])
+# For Safari: (time, KiB of each page process). It may give our tab a process it already
+# had, so ours is taken to be the one that grows in a phase.
+safari_samples: list[tuple[float, dict[int, int]]] = []
 
 
 def watch() -> list[tuple[int, bool]]:
@@ -126,8 +131,7 @@ def watch() -> list[tuple[int, bool]]:
     rows = processes()
     if browser == 'safari':
         return [(pid, 'WebContent' in command) for pid, _, command in rows
-                if ('com.apple.WebKit.WebContent' in command and pid not in safari_pages_before)
-                or 'com.apple.WebKit.Networking' in command or 'com.apple.WebKit.GPU' in command]
+                if any(f'com.apple.WebKit.{kind}' in command for kind in ('WebContent', 'Networking', 'GPU'))]
     tree = {process.pid} if process else set()
     grown = True
     while grown:
@@ -142,8 +146,11 @@ def sample() -> None:
     global watched
     if time.time() - watched[0] > 0.5:
         watched = (time.time(), watch())
-    sizes = [(footprint(pid), page) for pid, page in watched[1]]
-    samples.append((time.time(), sum(k for k, page in sizes if page), sum(k for k, _ in sizes)))
+    sizes = [(pid, footprint(pid), page) for pid, page in watched[1]]
+    now = time.time()
+    samples.append((now, sum(k for _, k, page in sizes if page), sum(k for _, k, _ in sizes)))
+    if browser == 'safari':
+        safari_samples.append((now, {pid: k for pid, k, page in sizes if page}))
 
 
 users_own = browser != 'safari' and running('Google Chrome' if browser == 'chrome' else 'firefox')
@@ -179,12 +186,12 @@ try:
         subprocess.run(['open', '-a', 'Safari', url], check=True)
     started = asked = time.monotonic()
     while time.monotonic() - started < limit:
-        if not finished.is_set():
+        if sampling.is_set():
             sample()
-        if finished.wait(0.01):
+        if finished.wait(0.01 if sampling.is_set() else 0.2):
             state = 'finished'
             break
-        if browser == 'safari' and time.monotonic() - asked > 60:
+        if browser == 'safari' and time.monotonic() - asked > int(os.environ.get('HARNESS_SILENCE', '60')):
             state = 'NOT finished: the page stopped answering (closed, or its thread is frozen)'
             break
 finally:
@@ -237,4 +244,15 @@ finally:
         begun = before[name]
         base = [statistics.median([s[i] for s in samples if begun - 0.6 <= s[0] <= begun] or [0]) for i in (1, 2)]
         peak = [max([s[i] for s in samples if begun <= s[0] <= at + 0.1] or [0]) for i in (1, 2)]
-        print(f'  {name}: pages {(peak[0] - base[0]) / 1024:+.0f} MiB, all processes {(peak[1] - base[1]) / 1024:+.0f} MiB over before, {at - begun:.2f} s')
+        if browser == 'safari':
+            grew = []
+            for pid in {pid for t, sizes in safari_samples if begun <= t <= at + 0.1 for pid in sizes}:
+                was = statistics.median([sizes[pid] for t, sizes in safari_samples if begun - 0.6 <= t <= begun and pid in sizes] or [0])
+                top = max(sizes[pid] for t, sizes in safari_samples if begun <= t <= at + 0.1 and pid in sizes)
+                grew.append((top - was, top))
+            ours, ours_peak = max(grew, default=(0, 0))
+            print(f'  {name}: the page process that grew {ours / 1024:+.0f} MiB (peak {ours_peak / 1024:.0f}), '
+                  f'all processes {(peak[1] - base[1]) / 1024:+.0f} MiB over before, {at - begun:.2f} s')
+            continue
+        print(f'  {name}: pages {(peak[0] - base[0]) / 1024:+.0f} MiB, all processes {(peak[1] - base[1]) / 1024:+.0f} MiB over before, '
+              f'{at - begun:.2f} s; all processes {base[1] / 1024:.0f} MiB before, {peak[1] / 1024:.0f} at the peak')
