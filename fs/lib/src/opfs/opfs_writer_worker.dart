@@ -23,8 +23,8 @@ const opfsTemporaryDirectoryName = '.fs_shim_tmp';
 /// The Web Lock of the file at [segments] from the root of the origin private file system.
 String opfsLockName(List<String> segments) => 'fs_shim:${segments.join('/')}';
 
-/// The Web Lock of the temporary file [name] of the file system rooted at [base], held
-/// while its handle is put aside.
+/// The Web Lock of the temporary file [name] of the file system rooted at [base], held while a
+/// streamed write fills it.
 String opfsTemporaryLockName(List<String> base, String name) =>
     'fs_shim_temporary:${[...base, name].join('/')}';
 
@@ -83,9 +83,11 @@ function locked(path, body) {
 
 const temporaryLock = (base, name) => 'fs_shim_temporary:' + [...base, name].join('/');
 
-// Removes what a page that closed in the middle of a write left. One being written is held:
-// by its handle, or by its lock while the handle is put aside. (Firefox dates a file never
-// opened from its first reading, so one left that early, empty, goes at a later sweep.)
+// Removes what a page that closed in the middle of a write left. A streamed write holds its
+// file's lock for as long as it lasts: a handle alone does not keep a file from removal in
+// Safari. A whole write ends within one request, on a file too new to be taken. (Firefox dates
+// a file never opened from its first reading, so one left that early, empty, goes at a later
+// sweep.)
 async function sweep(folder, base) {
   for await (const [name, handle] of folder.entries()) {
     const remove = async () => {
@@ -132,6 +134,9 @@ async function openHandle(temporary) {
   } catch (error) {
     openHandles--;
     lookAgain();
+    // Safari reports a file held open elsewhere as InvalidStateError, where the standard (and
+    // Chrome and Firefox) say NoModificationAllowedError.
+    if (error.name === 'InvalidStateError') throw new DOMException(error.message, 'NoModificationAllowedError');
     throw error;
   }
 }
@@ -139,7 +144,6 @@ async function openHandle(temporary) {
 function putAside(temporary) {
   resting.delete(temporary);
   temporary.leaving = (async () => {
-    temporary.letGo = await keep(temporary.lock);
     try { await closeHandle(temporary); } catch (error) { temporary.broken = error; }
     temporary.leaving = null;
   })();
@@ -153,8 +157,6 @@ async function wake(temporary) {
   if (temporary.broken) throw temporary.broken;
   if (temporary.access) return;
   await openHandle(temporary);
-  temporary.letGo();
-  temporary.letGo = null;
 }
 
 function rest(temporary) {
@@ -206,7 +208,7 @@ async function finish(temporary) {
   if (temporary.access) await closeHandle(temporary);
 }
 
-// Lets go of the lock of a file that was put aside, once it is in its place or gone.
+// Lets go of the lock of a streamed file, once it is in its place or gone.
 function done(temporary) {
   temporary.letGo?.();
   temporary.letGo = null;
@@ -281,6 +283,7 @@ const operations = {
   },
   async open(m) {
     const temporary = await openTemporary(m.base);
+    temporary.letGo = await keep(temporary.lock);
     writers.set(temporary.name, temporary);
     rest(temporary);
     return temporary.name;

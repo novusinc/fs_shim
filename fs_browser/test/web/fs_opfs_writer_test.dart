@@ -38,31 +38,54 @@ extension type _Function._(JSFunction _) implements JSFunction {
 extension type _Worker._(JSObject _) implements JSObject {
   external factory _Worker(String url);
   external set onmessage(JSFunction handler);
+  external void postMessage(JSAny? message);
   external void terminate();
 }
 
 /// Opens a synchronous access handle on the file at [segments] in a worker of the test's
-/// own, as another user of the file would; the returned function lets it go.
-Future<void Function()> _holdOpen(List<String> segments) async {
+/// own, as another user of the file would; returns what lets it go (once it is let go), or null
+/// where the browser refuses the handle.
+Future<Future<void> Function()?> _holdOpen(List<String> segments) async {
   final source =
       """
 (async () => {
-  let directory = await navigator.storage.getDirectory();
-  const path = ${jsonEncode(segments)};
-  for (const name of path.slice(0, -1)) directory = await directory.getDirectoryHandle(name);
-  globalThis.held = await (await directory.getFileHandle(path.at(-1))).createSyncAccessHandle();
-  postMessage('held');
+  try {
+    let directory = await navigator.storage.getDirectory();
+    const path = ${jsonEncode(segments)};
+    for (const name of path.slice(0, -1)) directory = await directory.getDirectoryHandle(name);
+    globalThis.held = await (await directory.getFileHandle(path.at(-1))).createSyncAccessHandle();
+    postMessage('held');
+  } catch (error) {
+    postMessage('refused');
+  }
 })();
+onmessage = () => {
+  globalThis.held.close();
+  postMessage('released');
+};
 """;
   final url = web.URL.createObjectURL(
     web.Blob([source.toJS].toJS, web.BlobPropertyBag(type: 'text/javascript')),
   );
   final worker = _Worker(url);
-  final held = Completer<void>();
-  worker.onmessage = ((JSObject _) => held.complete()).toJS;
-  await held.future;
+  var answer = Completer<String>();
+  worker.onmessage = ((_Message message) => answer.complete(message.data)).toJS;
+  final held = await answer.future == 'held';
   web.URL.revokeObjectURL(url);
-  return () => worker.terminate();
+  if (!held) {
+    worker.terminate();
+    return null;
+  }
+  return () async {
+    answer = Completer<String>();
+    worker.postMessage(''.toJS);
+    await answer.future;
+    worker.terminate();
+  };
+}
+
+extension type _Message._(JSObject _) implements JSObject {
+  external String get data;
 }
 
 /// Counts the page's calls of `createWritable` while [body] runs.
@@ -772,21 +795,27 @@ void main() {
       },
     );
 
-    test('put aside keep their file by a lock until it is in place', () async {
-      OpfsWriterWorker.handleLimit = 1;
-      final first = file('first').openWrite()..add(filled(_written, 1));
-      await first.flush();
-      final second = file('second').openWrite()..add(filled(_written, 2));
-      await second.flush();
+    test(
+      'of streamed files keep a lock on them until they are in place',
+      () async {
+        final first = file('first').openWrite()..add(filled(_written, 1));
+        await first.flush();
+        // Its handle open.
+        expect(await temporaryLocks(), hasLength(1));
 
-      expect(await temporaryLocks(), isNotEmpty);
+        OpfsWriterWorker.handleLimit = 1;
+        final second = file('second').openWrite()..add(filled(_written, 2));
+        await second.flush();
+        // The first one's handle put aside.
+        expect(await temporaryLocks(), hasLength(2));
 
-      await first.close();
-      await second.close();
-      expect(await temporaryLocks(), isEmpty);
-      expect(await file('first').readAsBytes(), filled(_written, 1));
-      expect(await file('second').readAsBytes(), filled(_written, 2));
-    });
+        await first.close();
+        await second.close();
+        expect(await temporaryLocks(), isEmpty);
+        expect(await file('first').readAsBytes(), filled(_written, 1));
+        expect(await file('second').readAsBytes(), filled(_written, 2));
+      },
+    );
 
     test(
       'put aside, in another page, keep their file from the sweep',
@@ -848,17 +877,48 @@ void main() {
     );
 
     test('fails a write the browser refuses, with why', () async {
-      final target = file('a');
-      await target.writeAsString('old');
-      final release = await _holdOpen(opfsPathSegments(target.path));
-      addTearDown(release);
+      final before = OpfsWriterWorker.handleLimit;
+      addTearDown(() => OpfsWriterWorker.handleLimit = before);
+      OpfsWriterWorker.handleLimit = 1;
+      final (own, _, ownName) = await ownRoot();
+      File at(String name) => own.file(own.path.join(own.path.separator, name));
+      final refused = at('a').openWrite()..add(filled(_written, 1));
+      await refused.flush();
+      final other = at('b').openWrite()..add(filled(_written, 2));
+      await other.flush();
+      // Another holder takes the file whose handle the worker put aside (the other file's
+      // handle is the worker's, and refused to the holder): the worker cannot have it back.
+      final releases = <Future<void> Function()>[];
+      for (final path in await temporaryFiles(own)) {
+        final release = await _holdOpen([
+          ownName,
+          opfsTemporaryDirectoryName,
+          own.path.basename(path),
+        ]);
+        if (release != null) releases.add(release);
+      }
+      addTearDown(
+        () => Future.wait([for (final release in releases) release()]),
+      );
+      expect(releases, hasLength(1));
 
+      refused.add(filled(_written, 1));
       await expectLater(
-        target.writeAsString('new'),
+        refused.close(),
         throwsA(
-          isA<FileSystemException>().having((e) => e.status, 'status', 16),
+          isA<FileSystemException>()
+              .having((e) => e.status, 'status', 16)
+              // The browser's own explanation follows the operation.
+              .having(
+                (e) => e.message,
+                'message',
+                matches(r'^Write failed: .+'),
+              ),
         ),
       );
+      await other.close();
+      expect(await at('a').exists(), isFalse);
+      expect(await at('b').readAsBytes(), filled(_written, 2));
     });
 
     test('reports the browser errors as file system exceptions', () {
