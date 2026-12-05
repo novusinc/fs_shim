@@ -1075,10 +1075,9 @@ class FileSystemIdb extends Object
                                     } else if (entity != null) {
                                       ctlr.add(
                                         linkNodeToFileSystemEntity(
-                                              relativePath,
-                                              entity,
-                                            )
-                                            as IdbFileSystemEntity,
+                                          relativePath,
+                                          entity,
+                                        ) as IdbFileSystemEntity,
                                       );
 
                                       // recursive?

@@ -63,9 +63,9 @@ class IoRandomAccessFile with DefaultRandomAccessFileMixin {
     List<int> buffer, [
     int start = 0,
     int? end,
-  ]) => ioWrapCall(
-    () => ioRandomAccessFile.writeFrom(buffer, start, end),
-  ).then(_wrap);
+  ]) =>
+      ioWrapCall(() => ioRandomAccessFile.writeFrom(buffer, start, end))
+          .then(_wrap);
 
   @override
   Future<RandomAccessFile> writeString(

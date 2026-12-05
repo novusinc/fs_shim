@@ -408,9 +408,12 @@ class OpfsWriterWorker {
 
   /// The most handles the worker had open at once since this was last asked.
   @visibleForTesting
-  Future<int> mostOpenHandles() async =>
-      ((await _call('mostOpen', '/', 'Write failed', {})) as JSNumber)
-          .toDartInt;
+  Future<int> mostOpenHandles() async => ((await _call(
+    'mostOpen',
+    '/',
+    'Write failed',
+    {},
+  )) as JSNumber).toDartInt;
 
   _Worker? _worker;
   var _nextId = 0;
@@ -541,10 +544,12 @@ class OpfsWriterWorker {
   });
 
   /// Starts a temporary file for a write that comes in pieces; returns its writer.
-  Future<String> open(List<String> base, String path) async =>
-      ((await _call('open', path, 'Write failed', {'base': _segments(base)}))
-              as JSString)
-          .toDart;
+  Future<String> open(List<String> base, String path) async => ((await _call(
+    'open',
+    path,
+    'Write failed',
+    {'base': _segments(base)},
+  )) as JSString).toDart;
 
   /// Adds [data], handed over, to [writer]'s file.
   Future<void> write(String writer, Uint8List data, String path) => _call(

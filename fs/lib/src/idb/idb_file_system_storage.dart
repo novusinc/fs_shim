@@ -446,9 +446,8 @@ class IdbFileSystemStorage {
     var last = first;
     if (initialEntity.hasPageSize) {
       // Max from initial content.
-      var initialLast = FilePartHelper(
-        initialEntity.filePageSize,
-      ).endPageIndexFromPosition(initialEntity.fileSize);
+      var initialLast = FilePartHelper(initialEntity.filePageSize)
+          .endPageIndexFromPosition(initialEntity.fileSize);
       last = max(last, initialLast);
     }
 
@@ -473,9 +472,8 @@ class IdbFileSystemStorage {
     var last = first;
     if (initialEntity.hasPageSize) {
       // Max from initial content.
-      var initialLast = FilePartHelper(
-        initialEntity.filePageSize,
-      ).endPageIndexFromPosition(initialEntity.fileSize);
+      var initialLast = FilePartHelper(initialEntity.filePageSize)
+          .endPageIndexFromPosition(initialEntity.fileSize);
       last = max(last, initialLast);
     }
 

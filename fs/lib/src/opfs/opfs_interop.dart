@@ -186,33 +186,36 @@ Stream<Uint8List> opfsReadPieces(
   if (left <= 0) return;
   final source = from == 0 && to == file.size ? file : file.slice(from, to);
   final reader = source.stream().getReader();
-  Uint8List? piece;
+  // Pieces are gathered in JavaScript memory: copying the stream's chunks into Dart memory
+  // costs, as WebAssembly, a call across to JavaScript for every byte. A caller that only
+  // passes the bytes on (to a file, a request, a blob) never pays it.
+  JSUint8Array? piece;
   var filled = 0;
   try {
     while (left > 0) {
       final result = await reader.read().toDart;
       if (result.done) break;
-      var chunk = result.value!.toDart;
-      while (chunk.isNotEmpty && left > 0) {
-        final wanted = piece?.length ?? (left < size ? left : size);
+      var chunk = result.value!;
+      var length = chunk._length;
+      while (length > 0 && left > 0) {
+        final wanted = piece?._length ?? (left < size ? left : size);
         // A chunk that is a whole piece is handed on as it is.
-        if (piece == null && chunk.length == wanted) {
+        if (piece == null && length == wanted) {
           left -= wanted;
-          yield chunk;
+          yield chunk.toDart;
           break;
         }
-        final into = piece ??= Uint8List(wanted);
-        final take = chunk.length < wanted - filled
-            ? chunk.length
-            : wanted - filled;
-        into.setRange(filled, filled + take, chunk);
+        final into = piece ??= JSUint8Array.withLength(wanted);
+        final take = length < wanted - filled ? length : wanted - filled;
+        into._set(take == length ? chunk : chunk._subarray(0, take), filled);
         filled += take;
         left -= take;
-        chunk = Uint8List.sublistView(chunk, take);
+        length -= take;
+        if (length > 0) chunk = chunk._subarray(take, take + length);
         if (filled == wanted) {
           piece = null;
           filled = 0;
-          yield into;
+          yield into.toDart;
         }
       }
     }
@@ -257,4 +260,15 @@ Future<void> opfsWriteFileHandle(OpfsFileHandle handle, Uint8List bytes) async {
   } finally {
     await writable.close().toDart;
   }
+}
+
+extension on JSUint8Array {
+  @JS('length')
+  external int get _length;
+
+  @JS('set')
+  external void _set(JSUint8Array source, int offset);
+
+  @JS('subarray')
+  external JSUint8Array _subarray(int begin, int end);
 }

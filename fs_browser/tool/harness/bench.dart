@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:fs_shim/fs_opfs_web.dart';
+
 import 'shim.dart';
 
 const kib = 1024;
