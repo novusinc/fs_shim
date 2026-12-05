@@ -20,6 +20,9 @@ extension type _Bytes._(JSObject _) implements JSObject {
 extension on JSUint8Array {
   @JS('buffer')
   external JSArrayBuffer get _buffer;
+
+  @JS('subarray')
+  external JSUint8Array _subarray(int begin, int end);
 }
 
 @JS('Uint32Array')
@@ -105,6 +108,40 @@ void main() {
       if (sum != expected) throw StateError('sum');
       return sum;
     });
+    // As a read gathers: chunks of 64 KiB into a piece of 1 MiB.
+    final chunks = [
+      for (var at = 0; at < size; at += 64 * 1024)
+        jsArray._subarray(at, at + 64 * 1024).toDart,
+    ];
+    final piece = Uint8List(mib);
+    row(
+      'copy JavaScript to Dart, 1 byte per call, 64 KiB chunks into a 1 MiB piece',
+      () {
+        for (var i = 0; i < chunks.length; i++) {
+          piece.setRange(
+            (i % 16) * 64 * 1024,
+            (i % 16 + 1) * 64 * 1024,
+            chunks[i],
+          );
+        }
+        return piece[mib - 1];
+      },
+    );
+    row(
+      'copy JavaScript to Dart, 1 byte per call, 64 KiB chunks into new 1 MiB pieces',
+      () {
+        var into = Uint8List(mib);
+        for (var i = 0; i < chunks.length; i++) {
+          if (i % 16 == 0) into = Uint8List(mib);
+          into.setRange(
+            (i % 16) * 64 * 1024,
+            (i % 16 + 1) * 64 * 1024,
+            chunks[i],
+          );
+        }
+        return into[mib - 1];
+      },
+    );
     row(
       'copy to Dart 4 bytes per call, then read each byte of a byte view',
       () {
