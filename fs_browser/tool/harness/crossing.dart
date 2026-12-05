@@ -38,6 +38,20 @@ int sumBytes(Uint8List bytes) {
   return sum;
 }
 
+/// The bytes of [words] in a byte list of Dart's (little-endian, as every browser lays out a
+/// JavaScript Uint32Array).
+Uint8List unpack(Uint32List words) {
+  final out = Uint8List(words.length * 4);
+  for (var i = 0, o = 0; i < words.length; i++, o += 4) {
+    final w = words[i];
+    out[o] = w & 0xff;
+    out[o + 1] = w >> 8 & 0xff;
+    out[o + 2] = w >> 16 & 0xff;
+    out[o + 3] = w >> 24;
+  }
+  return out;
+}
+
 int sumWords(Uint32List words) {
   var sum = 0;
   for (var i = 0; i < words.length; i++) {
@@ -142,6 +156,18 @@ void main() {
         return into[mib - 1];
       },
     );
+    row('copy to Dart 4 bytes per call, then unpack into a byte list', () {
+      final words = Uint32List(size ~/ 4)..setRange(0, size ~/ 4, jsWords);
+      final bytes = unpack(words);
+      if (bytes[size - 1] != native[size - 1]) throw StateError('unpacked');
+      return bytes[size - 1];
+    });
+    row('copy to Dart 4 bytes per call, unpack, then read each byte there', () {
+      final words = Uint32List(size ~/ 4)..setRange(0, size ~/ 4, jsWords);
+      final sum = sumBytes(unpack(words));
+      if (sum != expected) throw StateError('sum');
+      return sum;
+    });
     row(
       'copy to Dart 4 bytes per call, then read each byte of a byte view',
       () {
