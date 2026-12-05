@@ -69,8 +69,9 @@ void main() {
             blocks++;
           }
         }
-        if (blocks != size ~/ 64 || block[0] != 3)
+        if (blocks != size ~/ 64 || block[0] != 3) {
           throw StateError('blocks $blocks');
+        }
       },
     );
     bench('readAsBytes $label', size, (file) async {
