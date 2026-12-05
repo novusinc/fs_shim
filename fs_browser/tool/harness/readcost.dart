@@ -57,6 +57,22 @@ void main() {
         }
       }
     });
+    bench(
+      'openRead $label, taken 64 bytes at a time (as an MD5 hash takes it)',
+      size,
+      (file) async {
+        final block = Uint8List(64);
+        var blocks = 0;
+        await for (final piece in file.openRead()) {
+          for (var at = 0; at + 64 <= piece.length; at += 64) {
+            block.setRange(0, 64, piece, at);
+            blocks++;
+          }
+        }
+        if (blocks != size ~/ 64 || block[0] != 3)
+          throw StateError('blocks $blocks');
+      },
+    );
     bench('readAsBytes $label', size, (file) async {
       if ((await file.readAsBytes()).length != size) throw StateError('short');
     });
