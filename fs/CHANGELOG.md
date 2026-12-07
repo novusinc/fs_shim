@@ -17,8 +17,9 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
 * Folders and files picked by the user are written from the page, as before
 * Changed: `openRead` of more than 16 MiB comes in 1 MiB pieces; a renamed file keeps its modified time (as io); reading a file
   deleted before the stream is listened to fails with a `FileSystemException` (a browser error before); appends to one file at
-  once are all kept (one was); a removal or rename during a write waits for it (it failed in Chrome and Firefox); a read of a
-  file replaced meanwhile gives the old content (Safari could mix the two)
+  once are all kept (one was); a removal or rename during a write waits for it (it failed in Chrome and Firefox); a read already
+  receiving bytes when its file is replaced gives the old content (Safari could mix the two); one that has received none
+  yet may get the new content or, in Firefox, fail with a `FileSystemException`
 * Faster: renaming, copying and reading the end of a large file, and writing a large stream (in Chrome)
 * Slower than 2.8.0: a small new file or its copy (under 1 ms more in Chrome, 2 to 3 ms in Firefox), many tiny `add`s (about
   half as long again), reading about 1 MiB in Chrome (about 0.5 ms more) and, in Firefox, writing about 1 MiB in one `add`
@@ -29,7 +30,8 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
 * Changed, on memory and IndexedDB as on OPFS: `File.exists()` is false for a directory and `Directory.exists()` for a
   file, as io (both were true for either)
 * Fixed, on OPFS: what another call or tab did between two steps surfaced as a browser error, or as "not empty" for any
-  failure to delete a directory; it is a `FileSystemException` now
+  failure to delete a directory; it is a `FileSystemException` now. A rename of a file that another one has just taken is
+  "not found" in Safari too, which reports it as an unknown error
 
 ## 2.8.0
 

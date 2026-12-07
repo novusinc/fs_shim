@@ -452,7 +452,18 @@ class FileSystemOpfsImpl extends Object
         await opfsLockedPair(
           opfsLockName([...base, ...segments]),
           opfsLockName([...base, ...newSegments]),
-          () => src.move(newParent, newName).toDart,
+          () async {
+            try {
+              await src.move(newParent, newName).toDart;
+            } catch (_) {
+              // The source went meanwhile, which Safari reports only as
+              // `UnknownError`.
+              if (await _childType(parent, name) == null) {
+                throw opfsNotFoundException(path, 'Rename failed');
+              }
+              rethrow;
+            }
+          },
         );
         return;
       }
