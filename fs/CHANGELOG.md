@@ -33,6 +33,9 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
   failure to delete a directory; it is a `FileSystemException` now. A rename of a file that another one has just taken is
   "not found" in Safari too, which reports it as an unknown error
 
+* Changed, on OPFS as WebAssembly: what a read gives stays in JavaScript memory, so bytes that are only passed on are no
+  longer copied into Dart memory and back. Code that reads them one by one should copy a piece first
+
 ## 2.8.0
 
 * web: `fileSystemWeb` stores files in 256 KiB pages (one record per file before), as do
