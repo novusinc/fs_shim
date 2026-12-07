@@ -195,6 +195,14 @@ abstract class FileSystemOpfsWeb extends fs.FileSystem {
       await requestPermission(handle, mode: permissionModeReadWrite) ==
       permissionGranted;
 
+  /// The browser `File`, a `Blob`, of the file at [path], without reading its bytes: for
+  /// what takes one, such as an upload or `URL.createObjectURL`. It is a `JSObject`
+  /// (`blob as web.Blob`), the content as it was when asked for: reading it may fail once
+  /// the file has changed or gone.
+  ///
+  /// Throws a [fs.FileSystemException] where there is no file at [path].
+  Future<Object> fileBlob(String path);
+
   /// Returns the OPFS root directory handle using `navigator.storage.getDirectory()`.
   ///
   /// Only available on the web.

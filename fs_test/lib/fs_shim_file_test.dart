@@ -82,6 +82,14 @@ void defineTests(FileSystemTestContext ctx) {
       expect(await file.exists(), isFalse);
     });
 
+    test('exists_is_of_its_own_kind', () async {
+      final dir = await ctx.prepare();
+      final sub = await fs.directory(fs.path.join(dir.path, 'sub')).create();
+      final file = await fs.file(fs.path.join(dir.path, 'file')).create();
+      expect(await fs.file(sub.path).exists(), isFalse);
+      expect(await fs.directory(file.path).exists(), isFalse);
+    });
+
     test('create', () async {
       final dir = await ctx.prepare();
 

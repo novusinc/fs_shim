@@ -2,6 +2,7 @@
 
 library;
 
+import 'dart:collection';
 import 'dart:js_interop';
 import 'dart:typed_data';
 
@@ -20,6 +21,9 @@ import 'opfs_file_system_entity.dart';
 import 'opfs_file_system_exception.dart';
 import 'opfs_fs.dart';
 import 'opfs_interop.dart';
+import 'opfs_locks.dart';
+import 'opfs_write_buffer.dart';
+import 'opfs_writer_worker.dart';
 
 /// OPFS file system implementation.
 class FileSystemOpfsImpl extends Object
@@ -40,6 +44,32 @@ class FileSystemOpfsImpl extends Object
   Future<OpfsDirectoryHandle> get _rootHandle async => _root ??=
       await (_rootHandleProvider?.call() ??
           opfsNavigator.storage.getDirectory().toDart);
+
+  Future<List<String>?>? _workerBase;
+
+  /// Where this file system's root is in the origin private file system, where files are
+  /// written by the writer worker; null where it is outside (a folder the person picked).
+  @protected
+  Future<List<String>?> get workerBase => _workerBase ??= _findWorkerBase();
+
+  Future<List<String>?> _findWorkerBase() async {
+    if (_rootHandleProvider == null) return const <String>[];
+    final root = await opfsNavigator.storage.getDirectory().toDart;
+    final names = await root.resolve(await _rootHandle).toDart;
+    return names == null
+        ? null
+        : [for (final name in names.toDart) name.toDart];
+  }
+
+  /// Runs [body] holding the lock of the file at [segments], where the worker writes.
+  Future<T> _holding<T>(
+    List<String> segments,
+    Future<T> Function() body,
+  ) async {
+    final base = await workerBase;
+    if (base == null) return body();
+    return opfsLocked(opfsLockName([...base, ...segments]), body);
+  }
 
   @override
   String get name => 'opfs';
@@ -186,9 +216,6 @@ class FileSystemOpfsImpl extends Object
         fs.FileSystemEntityType.notFound;
   }
 
-  Future<bool> exists(String path) async =>
-      (await type(path)) != fs.FileSystemEntityType.notFound;
-
   Future<OpfsFileStat> stat(String path) async {
     final stat = OpfsFileStat();
     final segments = opfsPathSegments(path);
@@ -206,13 +233,7 @@ class FileSystemOpfsImpl extends Object
     if (type == null) {
       stat.type = fs.FileSystemEntityType.notFound;
     } else if (type == fs.FileSystemEntityType.file) {
-      final handle = await parent.getFileHandle(name).toDart;
-      final file = await handle.getFile().toDart;
-      stat.type = type;
-      stat.size = file.size;
-      stat.modified = DateTime.fromMillisecondsSinceEpoch(
-        file.lastModified.round(),
-      );
+      return fileStat(path, () => parent.getFileHandle(name).toDart);
     } else {
       stat.type = type;
       stat.size = 0;
@@ -220,7 +241,39 @@ class FileSystemOpfsImpl extends Object
     return stat;
   }
 
-  Future<void> createDirectory(String path, {bool recursive = false}) async {
+  /// What `stat` says of the file [handle] gives: not found where it has just gone.
+  @protected
+  Future<OpfsFileStat> fileStat(
+    String path,
+    Future<OpfsFileHandle> Function() handle,
+  ) async {
+    final stat = OpfsFileStat();
+    try {
+      final file = await opfsTranslating(
+        path,
+        'Stat failed',
+        () async => (await handle()).getFile().toDart,
+      );
+      stat.type = fs.FileSystemEntityType.file;
+      stat.size = file.size;
+      stat.modified = DateTime.fromMillisecondsSinceEpoch(
+        file.lastModified.round(),
+      );
+    } on fs.FileSystemException catch (e) {
+      if (e.status != fs.FileSystemException.statusNotFound) rethrow;
+      stat.type = fs.FileSystemEntityType.notFound;
+    }
+    return stat;
+  }
+
+  Future<void> createDirectory(String path, {bool recursive = false}) =>
+      opfsTranslating(
+        path,
+        'Creation failed',
+        () => _createDirectory(path, recursive),
+      );
+
+  Future<void> _createDirectory(String path, bool recursive) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       // Root always exists.
@@ -246,7 +299,14 @@ class FileSystemOpfsImpl extends Object
         .toDart;
   }
 
-  Future<void> createFile(String path, {bool recursive = false}) async {
+  Future<void> createFile(String path, {bool recursive = false}) =>
+      opfsTranslating(
+        path,
+        'Creation failed',
+        () => _createFile(path, recursive),
+      );
+
+  Future<void> _createFile(String path, bool recursive) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsIsADirectoryException(path, 'Creation failed');
@@ -274,7 +334,17 @@ class FileSystemOpfsImpl extends Object
     fs.FileSystemEntityType type,
     String path, {
     bool recursive = false,
-  }) async {
+  }) => opfsTranslating(
+    path,
+    'Deletion failed',
+    () => _delete(type, path, recursive),
+  );
+
+  Future<void> _delete(
+    fs.FileSystemEntityType type,
+    String path,
+    bool recursive,
+  ) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsNotFoundException(path, 'Deletion failed');
@@ -301,19 +371,25 @@ class FileSystemOpfsImpl extends Object
         throw opfsNotEmptyException(path, 'Deletion failed');
       }
     }
-    try {
-      await parent
-          .removeEntry(name, OpfsRemoveOptions(recursive: recursive))
-          .toDart;
-    } catch (e) {
-      if (actual == fs.FileSystemEntityType.directory) {
-        throw opfsNotEmptyException(path, 'Deletion failed');
-      }
-      rethrow;
-    }
+    Future<void> remove() => parent
+        .removeEntry(name, OpfsRemoveOptions(recursive: recursive))
+        .toDart;
+    await (actual == fs.FileSystemEntityType.directory
+        ? remove()
+        : _holding(segments, remove));
   }
 
   Future<void> rename(
+    fs.FileSystemEntityType type,
+    String path,
+    String newPath,
+  ) => opfsTranslating(
+    path,
+    'Rename failed',
+    () => _rename(type, path, newPath),
+  );
+
+  Future<void> _rename(
     fs.FileSystemEntityType type,
     String path,
     String newPath,
@@ -364,13 +440,22 @@ class FileSystemOpfsImpl extends Object
           throw opfsNotEmptyException(path, 'Rename failed');
         }
         await newParent.removeEntry(newName).toDart;
-      } else {
+      } else if (await workerBase == null) {
         await newParent.removeEntry(newName).toDart;
       }
     }
 
     if (actual == fs.FileSystemEntityType.file) {
       final src = await parent.getFileHandle(name).toDart;
+      final base = await workerBase;
+      if (base != null) {
+        await opfsLockedPair(
+          opfsLockName([...base, ...segments]),
+          opfsLockName([...base, ...newSegments]),
+          () => src.move(newParent, newName).toDart,
+        );
+        return;
+      }
       final dst = await newParent
           .getFileHandle(newName, OpfsGetFileOptions(create: true))
           .toDart;
@@ -381,7 +466,7 @@ class FileSystemOpfsImpl extends Object
       final dst = await newParent
           .getDirectoryHandle(newName, OpfsGetDirectoryOptions(create: true))
           .toDart;
-      await _copyDirectoryInto(src, dst);
+      await _copyDirectoryInto(src, dst, segments, newSegments);
       await parent.removeEntry(name, OpfsRemoveOptions(recursive: true)).toDart;
     }
   }
@@ -389,8 +474,11 @@ class FileSystemOpfsImpl extends Object
   Future<void> _copyDirectoryInto(
     OpfsDirectoryHandle src,
     OpfsDirectoryHandle dst,
+    List<String> from,
+    List<String> to,
   ) async {
     final children = await opfsListValues(src).toList();
+    final base = await workerBase;
     for (final child in children) {
       final childName = child.name;
       if (child.kind == 'directory') {
@@ -401,7 +489,19 @@ class FileSystemOpfsImpl extends Object
               OpfsGetDirectoryOptions(create: true),
             )
             .toDart;
-        await _copyDirectoryInto(srcChild, dstChild);
+        await _copyDirectoryInto(
+          srcChild,
+          dstChild,
+          [...from, childName],
+          [...to, childName],
+        );
+      } else if (base != null) {
+        await OpfsWriterWorker.instance.copy(
+          base,
+          [...base, ...from, childName],
+          [...base, ...to, childName],
+          opfsPathContext.joinAll(['/', ...from, childName]),
+        );
       } else {
         final srcChild = await src.getFileHandle(childName).toDart;
         final dstChild = await dst
@@ -412,9 +512,23 @@ class FileSystemOpfsImpl extends Object
     }
   }
 
-  Future<void> copyFile(fs.File file, String newPath) async {
+  Future<void> copyFile(fs.File file, String newPath) =>
+      opfsTranslating(file.path, 'Copy failed', () => _copyFile(file, newPath));
+
+  Future<void> _copyFile(fs.File file, String newPath) async {
     final segments = opfsPathSegments(file.path);
     final newSegments = opfsPathSegments(newPath);
+    final base = await workerBase;
+    if (base != null) {
+      // The worker checks both ends as it copies.
+      await OpfsWriterWorker.instance.copy(
+        base,
+        [...base, ...segments],
+        [...base, ...newSegments],
+        file.path,
+      );
+      return;
+    }
     if (segments.isEmpty) {
       throw opfsNotFoundException(file.path, 'Copy failed');
     }
@@ -450,8 +564,9 @@ class FileSystemOpfsImpl extends Object
     await opfsWriteFileHandle(dst, await opfsReadFileHandle(src));
   }
 
-  /// Read all the bytes of an existing file.
-  Future<Uint8List> readFileBytes(String path) async {
+  /// The handle of the existing file at [path].
+  @protected
+  Future<OpfsFileHandle> existingFileHandle(String path) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsIsADirectoryException(path, 'Read failed');
@@ -469,9 +584,22 @@ class FileSystemOpfsImpl extends Object
     if (actual == null) {
       throw opfsNotFoundException(path, 'Read failed');
     }
-    final handle = await parent.getFileHandle(name).toDart;
-    return opfsReadFileHandle(handle);
+    return opfsTranslating(
+      path,
+      'Read failed',
+      () => parent.getFileHandle(name).toDart,
+    );
   }
+
+  @override
+  Future<Object> fileBlob(String path) async {
+    final handle = await existingFileHandle(path);
+    return opfsTranslating(path, 'Read failed', () => handle.getFile().toDart);
+  }
+
+  /// Read all the bytes of an existing file.
+  Future<Uint8List> readFileBytes(String path) async =>
+      opfsReadFileHandle(await existingFileHandle(path), path);
 
   /// Write [bytes] to [path] following [mode] (write truncates, append adds).
   Future<void> writeFileBytes(
@@ -479,6 +607,36 @@ class FileSystemOpfsImpl extends Object
     Uint8List bytes, {
     fs.FileMode mode = fs.FileMode.write,
   }) async {
+    final base = await workerBase;
+    if (base != null) {
+      // A copy: what is handed to the worker is taken from the caller.
+      await writeOwnedBytes(base, path, Uint8List.fromList(bytes), mode);
+      return;
+    }
+    await _writeFileBytesFromPage(path, bytes, mode);
+  }
+
+  /// Writes [bytes], which the caller gives up, through the worker.
+  @protected
+  Future<void> writeOwnedBytes(
+    List<String> base,
+    String path,
+    Uint8List bytes,
+    fs.FileMode mode,
+  ) => OpfsWriterWorker.instance.put(
+    base,
+    [...base, ...opfsPathSegments(path)],
+    bytes,
+    path,
+    append: mode == fs.FileMode.append,
+  );
+
+  /// Writes a file outside the origin private file system, where the worker cannot reach.
+  Future<void> _writeFileBytesFromPage(
+    String path,
+    Uint8List bytes,
+    fs.FileMode mode,
+  ) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsIsADirectoryException(path, 'Write failed');
@@ -507,25 +665,31 @@ class FileSystemOpfsImpl extends Object
     await opfsWriteFileHandle(handle, content);
   }
 
-  Stream<Uint8List> openRead(fs.File file, int? start, int? end) {
-    final controller = StreamController<Uint8List>(sync: true);
-    Future<void>(() async {
-      try {
-        var bytes = await readFileBytes(file.path);
-        if (start != null || end != null) {
-          final range = fileReadRange(start, end, bytes.length);
-          bytes = bytes.sublist(range.start, range.end);
-        }
-        if (bytes.isNotEmpty) {
-          controller.add(bytes);
-        }
-        await controller.close();
-      } catch (e) {
-        controller.addError(e);
-        await controller.close();
-      }
-    });
-    return controller.stream;
+  /// The longest read [openRead] gives in one piece; a longer one comes in pieces of
+  /// [readPieceSize].
+  static const wholeReadLimit = 16 * 1024 * 1024;
+
+  /// The pieces of a longer read: small, so that little read memory waits to be collected.
+  static const readPieceSize = 1024 * 1024;
+
+  Stream<Uint8List> openRead(fs.File file, int? start, int? end) async* {
+    final handle = await existingFileHandle(file.path);
+    final blob = await opfsTranslating(
+      file.path,
+      'Read failed',
+      () => handle.getFile().toDart,
+    );
+    var from = 0;
+    var to = blob.size;
+    if (start != null || end != null) {
+      final range = fileReadRange(start, end, blob.size);
+      from = range.start;
+      to = range.end;
+    }
+    final pieceSize = to - from > wholeReadLimit
+        ? readPieceSize
+        : wholeReadLimit;
+    yield* opfsReadPieces(blob, from, to, pieceSize, file.path);
   }
 
   FileStreamSink openWrite(
@@ -547,8 +711,11 @@ class FileSystemOpfsImpl extends Object
 
     Future<void> listInto(String dirPath, OpfsDirectoryHandle handle) async {
       final children = await opfsListValues(handle).toList();
+      final hideTemporary =
+          opfsPathSegments(dirPath).isEmpty && await workerBase != null;
       for (final child in children) {
         final childName = child.name;
+        if (hideTemporary && childName == opfsTemporaryDirectoryName) continue;
         final childPath = opfsPathContext.join(dirPath, childName);
         if (child.kind == 'directory') {
           controller.add(OpfsDirectory(this, childPath));
@@ -566,7 +733,11 @@ class FileSystemOpfsImpl extends Object
       try {
         final segments = opfsPathSegments(path);
         final handle = await _navigateOrThrow(segments, path, 'List failed');
-        await listInto(path, handle);
+        await opfsTranslating(
+          path,
+          'List failed',
+          () => listInto(path, handle),
+        );
       } catch (e) {
         controller.addError(e);
       } finally {
@@ -577,19 +748,219 @@ class FileSystemOpfsImpl extends Object
   }
 }
 
-/// Write sink buffering in memory, flushed to OPFS on close.
+/// Write sink handing what it is given to the writer worker.
+///
+/// Whatever its size, a write goes into a temporary file that takes the target's place on
+/// [close]: the target is not touched before. What is added is gathered until [minimumWrite]
+/// waits and the worker is free, then handed over; a sink closed before that writes in one
+/// message. [addStream] pauses its source while more than [highWater] waits, and [flush]
+/// waits only then. Outside the origin private file system the content is kept until close.
 @visibleForTesting
 /// OpfsWriteStreamSink representation.
 class OpfsWriteStreamSink extends MemorySink {
   /// Write sink for [file] in [mode].
   OpfsWriteStreamSink(this._fs, this._file, this._mode);
 
+  static const highWater = 4 * 1024 * 1024;
+  static const minimumWrite = 64 * 1024;
+
   final FileSystemOpfsImpl _fs;
   final fs.File _file;
   final fs.FileMode _mode;
 
+  /// The buffers filled and not handed to the worker yet, oldest first, and the one being
+  /// filled. What was added since is kept as [MemorySink] keeps it.
+  final _filled = Queue<OpfsWriteBuffer>();
+  OpfsWriteBuffer? _filling;
+  var _buffered = 0;
+
+  List<String>? _base;
+  String? _writer;
+  Future<void> _writes = Future<void>.value();
+  var _busy = false;
+  var _inFlight = 0;
+  var _keptInMemory = false;
+  var _committed = false;
+  (Object, StackTrace)? _failure;
+  Future<void>? _closed;
+
+  /// Bytes added and not handed to the worker.
+  int get _waiting => _buffered + contentLength;
+
+  @override
+  void add(List<int> data) {
+    // Once a write has failed nothing more is written, so nothing more is kept: close
+    // reports the failure.
+    if (_failure != null || data.isEmpty) return;
+    // A buffer is taken once enough waits to be handed over, and only where the worker
+    // writes: a file open for a few bytes keeps just those.
+    if (_filling == null &&
+        (_base == null || _waiting + data.length < minimumWrite)) {
+      super.add(data);
+    } else {
+      if (contentLength > 0) _buffer(takeContent());
+      _buffer(asUint8List(data));
+    }
+    _pump();
+  }
+
+  /// Copies [bytes] into buffers, after what is in them.
+  void _buffer(Uint8List bytes) {
+    var at = 0;
+    while (at < bytes.length) {
+      final buffer = _filling ??= OpfsWriteBuffer.take();
+      final count = buffer.fill(bytes, at);
+      at += count;
+      _buffered += count;
+      if (buffer.isFull) {
+        _filled.add(buffer);
+        _filling = null;
+      }
+    }
+  }
+
+  void _pump() {
+    if (_keptInMemory ||
+        _busy ||
+        _failure != null ||
+        _closed != null ||
+        _waiting < minimumWrite) {
+      return;
+    }
+    _busy = true;
+    _writes = _drain()
+        .then<void>(
+          (_) {},
+          onError: (Object e, StackTrace s) {
+            _failure = (e, s);
+            _discard();
+          },
+        )
+        .whenComplete(() {
+          _busy = false;
+          _pump();
+        });
+  }
+
+  Future<void> _drain() async {
+    final base = _base ??= await _fs.workerBase;
+    if (base == null) {
+      _keptInMemory = true;
+      return;
+    }
+    final writer = _writer ??= await OpfsWriterWorker.instance.open(
+      base,
+      _file.path,
+    );
+    await _handOver(writer);
+  }
+
+  /// Hands [writer] all that waits, oldest first.
+  Future<void> _handOver(String writer) async {
+    final worker = OpfsWriterWorker.instance;
+    while (_waiting > 0) {
+      final OpfsWriteBuffer? buffer;
+      if (_filled.isNotEmpty) {
+        buffer = _filled.removeFirst();
+      } else {
+        buffer = _filling;
+        _filling = null;
+      }
+      if (buffer == null) {
+        final bytes = takeContent();
+        _inFlight = bytes.length;
+        await worker.write(writer, bytes, _file.path);
+      } else {
+        _buffered -= buffer.length;
+        _inFlight = buffer.length;
+        OpfsWriteBuffer.give(
+          await worker.writeBuffer(
+            writer,
+            buffer.data,
+            buffer.length,
+            _file.path,
+          ),
+        );
+      }
+      _inFlight = 0;
+    }
+  }
+
+  /// Lets go of all that waits: nothing more of it is written.
+  void _discard() {
+    takeContent();
+    for (final buffer in [..._filled, ?_filling]) {
+      OpfsWriteBuffer.give(buffer.data);
+    }
+    _filled.clear();
+    _filling = null;
+    _buffered = 0;
+  }
+
+  Future<void> _drained() async {
+    while (_busy) {
+      await _writes;
+    }
+  }
+
+  bool get _full => !_keptInMemory && _waiting + _inFlight > highWater;
+
+  @override
+  Future<void> flush() async {
+    while (_busy && _full) {
+      await _writes;
+    }
+  }
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    // The source is held back while what is gathered waits for the worker.
+    await for (final data in stream) {
+      add(data);
+      if (_full) await flush();
+    }
+  }
+
+  @override
+  Future close() => _closed ??= super.close().whenComplete(() async {
+    await _drained();
+    // Anything left was given up.
+    _discard();
+    final writer = _writer;
+    if (writer != null && !_committed) {
+      try {
+        await OpfsWriterWorker.instance.abort(writer, _file.path);
+      } on fs.FileSystemException {
+        // The close has already failed with why. A temporary file the abort could not
+        // remove is removed by a later write once abandoned.
+      }
+    }
+  });
+
   @override
   Future<void> onClose() async {
-    await _fs.writeFileBytes(_file.path, takeContent(), mode: _mode);
+    await _drained();
+    if (_failure case (final error, final stackTrace)) {
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+    final base = _base ??= await _fs.workerBase;
+    if (base == null) {
+      await _fs.writeFileBytes(_file.path, takeContent(), mode: _mode);
+      return;
+    }
+    final writer = _writer;
+    if (writer == null) {
+      await _fs.writeOwnedBytes(base, _file.path, takeContent(), _mode);
+      return;
+    }
+    await _handOver(writer);
+    _committed = true;
+    await OpfsWriterWorker.instance.commit(
+      writer,
+      base,
+      [...base, ...opfsPathSegments(_file.path)],
+      _file.path,
+      append: _mode == fs.FileMode.append,
+    );
   }
 }

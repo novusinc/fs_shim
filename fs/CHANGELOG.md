@@ -1,3 +1,36 @@
+## Unreleased (novusinc fork)
+
+OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds whole files in memory.
+
+* A write goes into a temporary file, in `.fs_shim_tmp` at the root of the file system (not listed), that is then moved into
+  the file's place: a file only ever changes to whole content. Writers of one file take turns, across tabs, under a Web Lock on
+  its path (Safari 15.2 and 15.3 have no Web Locks: within a page only)
+* `openWrite` writes as bytes are added (`addStream` holds its source back), through 1 MiB buffers that the worker hands
+  back to be filled again (up to 8 are kept), once 64 KiB waits. `openRead` gives a file or range of up to 16 MiB in one piece
+  and a longer one in 1 MiB pieces. `copy`, append and `rename` hold no file in memory
+* The worker keeps at most 64 files' synchronous access handles open (Safari allows about 250), putting aside those of
+  streams between two pieces, so any number of files can be written at once
+* `createWritable` is not used in the origin private file system: Safari keeps a copy on disk of every file written with it.
+  Writing works from Safari 15.2 (26 before)
+* Needs a dedicated worker started from a `blob:` URL: writing fails in a service worker, or under a content security policy
+  that does not allow `blob:` workers (reading works)
+* Folders and files picked by the user are written from the page, as before
+* Changed: `openRead` of more than 16 MiB comes in 1 MiB pieces; a renamed file keeps its modified time (as io); reading a file
+  deleted before the stream is listened to fails with a `FileSystemException` (a browser error before); appends to one file at
+  once are all kept (one was); a removal or rename during a write waits for it (it failed in Chrome and Firefox); a read of a
+  file replaced meanwhile gives the old content (Safari could mix the two)
+* Faster: renaming, copying and reading the end of a large file, and writing a large stream (in Chrome)
+* Slower than 2.8.0: a small new file or its copy (under 1 ms more in Chrome, 2 to 3 ms in Firefox), many tiny `add`s (about
+  half as long again), reading about 1 MiB in Chrome (about 0.5 ms more) and, in Firefox, writing about 1 MiB in one `add`
+  (a few ms more) or appending to a large file through a sink (about a third longer)
+* Fixed, on memory, IndexedDB and OPFS: an error given to a sink with `addError` was also thrown unhandled when `close` was not
+  called at once
+* Added: `FileSystemOpfsWeb.fileBlob(path)`, a file's `Blob` without reading its bytes
+* Changed, on memory and IndexedDB as on OPFS: `File.exists()` is false for a directory and `Directory.exists()` for a
+  file, as io (both were true for either)
+* Fixed, on OPFS: what another call or tab did between two steps surfaced as a browser error, or as "not empty" for any
+  failure to delete a directory; it is a `FileSystemException` now
+
 ## 2.8.0
 
 * web: `fileSystemWeb` stores files in 256 KiB pages (one record per file before), as do

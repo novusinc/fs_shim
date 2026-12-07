@@ -2,7 +2,6 @@
 
 library;
 
-import 'dart:js_interop';
 import 'dart:typed_data';
 
 import 'package:fs_shim/fs.dart' as fs;
@@ -42,6 +41,19 @@ class FileSystemOpfsFileHandlesImpl extends FileSystemOpfsImpl {
     '$operation is not supported on a file system made of file handles',
   );
 
+  /// The files are the person's own, outside the origin private file system.
+  @override
+  Future<List<String>?> get workerBase async => null;
+
+  @override
+  Future<OpfsFileHandle> existingFileHandle(String path) async {
+    if (opfsPathSegments(path).isEmpty) {
+      throw opfsIsADirectoryException(path, 'Read failed');
+    }
+    return _handleAt(path) ??
+        (throw opfsNotFoundException(path, 'Read failed'));
+  }
+
   @override
   bool operator ==(Object other) => identical(this, other);
 
@@ -73,13 +85,7 @@ class FileSystemOpfsFileHandlesImpl extends FileSystemOpfsImpl {
       stat.type = fs.FileSystemEntityType.notFound;
       return stat;
     }
-    final file = await handle.getFile().toDart;
-    stat.type = fs.FileSystemEntityType.file;
-    stat.size = file.size;
-    stat.modified = DateTime.fromMillisecondsSinceEpoch(
-      file.lastModified.round(),
-    );
-    return stat;
+    return fileStat(path, () async => handle);
   }
 
   @override
@@ -144,7 +150,7 @@ class FileSystemOpfsFileHandlesImpl extends FileSystemOpfsImpl {
     if (handle == null) {
       throw opfsNotFoundException(path, 'Read failed');
     }
-    return opfsReadFileHandle(handle);
+    return opfsReadFileHandle(handle, path);
   }
 
   @override

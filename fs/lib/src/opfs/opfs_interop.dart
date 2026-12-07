@@ -8,8 +8,11 @@
 /// private to the package.
 library;
 
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:typed_data';
+
+import 'opfs_file_system_exception.dart';
 
 @JS('navigator')
 external OpfsNavigator get _navigator;
@@ -88,6 +91,9 @@ extension type OpfsDirectoryHandle._(JSObject _) implements OpfsHandle {
 
   /// Async iterator over the directory values (handles).
   external OpfsAsyncIterator values();
+
+  /// The names from this directory down to [possibleDescendant], or null where it is not in it.
+  external JSPromise<JSArray<JSString>?> resolve(OpfsHandle possibleDescendant);
 }
 
 /// `FileSystemFileHandle`.
@@ -97,6 +103,9 @@ extension type OpfsFileHandle._(JSObject _) implements OpfsHandle {
   external JSPromise<OpfsWritableFileStream> createWritable([
     OpfsCreateWritableOptions options,
   ]);
+
+  /// Moves the file to [name] in [directory], over a file there.
+  external JSPromise<JSAny?> move(OpfsDirectoryHandle directory, String name);
 }
 
 /// `FileSystemWritableFileStream`.
@@ -117,6 +126,25 @@ extension type OpfsFileBlob._(JSObject _) implements JSObject {
   external double get lastModified;
 
   external JSPromise<JSArrayBuffer> arrayBuffer();
+
+  external OpfsFileBlob slice(int start, int end);
+
+  external OpfsReadableStream stream();
+}
+
+extension type OpfsReadableStream._(JSObject _) implements JSObject {
+  external OpfsStreamReader getReader();
+}
+
+extension type OpfsStreamReader._(JSObject _) implements JSObject {
+  external JSPromise<OpfsReadResult> read();
+
+  external JSPromise<JSAny?> cancel();
+}
+
+extension type OpfsReadResult._(JSObject _) implements JSObject {
+  external bool get done;
+  external JSUint8Array? get value;
 }
 
 /// Async iterator helper as returned by [OpfsDirectoryHandle.values].
@@ -127,6 +155,33 @@ extension type OpfsAsyncIterator._(JSObject _) implements JSObject {
 extension type OpfsAsyncIteratorResult._(JSObject _) implements JSObject {
   external bool get done;
   external OpfsHandle? get value;
+}
+
+/// `DOMException`, as far as it is read here.
+@JS('DOMException')
+extension type OpfsDomException._(JSObject _) implements JSObject {
+  external String get name;
+  external String get message;
+}
+
+/// [body], with an error the browser throws in it as the file system's exception for
+/// [operation] on [path]: between two steps another tab, or another call, may remove or
+/// hold a file. Anything else is thrown as it is.
+Future<T> opfsTranslating<T>(
+  String path,
+  String operation,
+  Future<T> Function() body,
+) async {
+  try {
+    return await body();
+  } catch (error, stackTrace) {
+    if (!error.isA<OpfsDomException>()) rethrow;
+    final thrown = error as OpfsDomException;
+    Error.throwWithStackTrace(
+      opfsNamedException(thrown.name, thrown.message, path, operation),
+      stackTrace,
+    );
+  }
 }
 
 /// Iterate the directory handle values.
@@ -144,11 +199,93 @@ Stream<OpfsHandle> opfsListValues(OpfsDirectoryHandle dir) async* {
   }
 }
 
-/// Read all the bytes of a file handle.
-Future<Uint8List> opfsReadFileHandle(OpfsFileHandle handle) async {
-  final file = await handle.getFile().toDart;
-  final buffer = await file.arrayBuffer().toDart;
-  return buffer.toDart.asUint8List();
+/// The bytes [from]..[to] of [file] in pieces of [size], read through its stream: unlike
+/// slices read one after another, a stream keeps giving the content it was opened on when the
+/// file is replaced. A stream that ends short fails, naming [path].
+Stream<Uint8List> opfsReadPieces(
+  OpfsFileBlob file,
+  int from,
+  int to,
+  int size,
+  String path,
+) async* {
+  var left = to - from;
+  if (left <= 0) return;
+  final source = from == 0 && to == file.size ? file : file.slice(from, to);
+  final reader = source.stream().getReader();
+  Uint8List? piece;
+  var filled = 0;
+  try {
+    while (left > 0) {
+      final OpfsReadResult result;
+      try {
+        result = await reader.read().toDart;
+      } catch (error, stackTrace) {
+        // Not always a `DOMException`: Chrome fails the stream of a removed file with
+        // `TypeError: network error`.
+        Error.throwWithStackTrace(
+          opfsIoException(path, 'Read failed: $error'),
+          stackTrace,
+        );
+      }
+      if (result.done) break;
+      var chunk = result.value!.toDart;
+      while (chunk.isNotEmpty && left > 0) {
+        final wanted = piece?.length ?? (left < size ? left : size);
+        // A chunk that is a whole piece is handed on as it is.
+        if (piece == null && chunk.length == wanted) {
+          left -= wanted;
+          yield chunk;
+          break;
+        }
+        final into = piece ??= Uint8List(wanted);
+        final take = chunk.length < wanted - filled
+            ? chunk.length
+            : wanted - filled;
+        into.setRange(filled, filled + take, chunk);
+        filled += take;
+        left -= take;
+        chunk = Uint8List.sublistView(chunk, take);
+        if (filled == wanted) {
+          piece = null;
+          filled = 0;
+          yield into;
+        }
+      }
+    }
+    if (left != 0) {
+      throw opfsIoException(
+        path,
+        'Read failed: the file changed while it was being read',
+      );
+    }
+  } finally {
+    unawaited(reader.cancel().toDart.then<void>((_) {}, onError: (_) {}));
+  }
+}
+
+/// Read all the bytes of a file handle, the file at [path] (its name where not given).
+Future<Uint8List> opfsReadFileHandle(
+  OpfsFileHandle handle, [
+  String? path,
+]) async {
+  final name = path ?? handle.name;
+  final file = await opfsTranslating(
+    name,
+    'Read failed',
+    () => handle.getFile().toDart,
+  );
+  var bytes = Uint8List(0);
+  await for (final piece in opfsReadPieces(
+    file,
+    0,
+    file.size,
+    file.size,
+    name,
+  )) {
+    bytes = piece;
+  }
+  return bytes;
 }
 
 /// Write all the bytes to a file handle, truncating any existing content.
