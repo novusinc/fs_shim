@@ -2,7 +2,6 @@
 
 library;
 
-import 'dart:js_interop';
 import 'dart:typed_data';
 
 import 'package:fs_shim/fs.dart' as fs;
@@ -86,13 +85,7 @@ class FileSystemOpfsFileHandlesImpl extends FileSystemOpfsImpl {
       stat.type = fs.FileSystemEntityType.notFound;
       return stat;
     }
-    final file = await handle.getFile().toDart;
-    stat.type = fs.FileSystemEntityType.file;
-    stat.size = file.size;
-    stat.modified = DateTime.fromMillisecondsSinceEpoch(
-      file.lastModified.round(),
-    );
-    return stat;
+    return fileStat(path, () async => handle);
   }
 
   @override

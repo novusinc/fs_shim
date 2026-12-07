@@ -157,6 +157,33 @@ extension type OpfsAsyncIteratorResult._(JSObject _) implements JSObject {
   external OpfsHandle? get value;
 }
 
+/// `DOMException`, as far as it is read here.
+@JS('DOMException')
+extension type OpfsDomException._(JSObject _) implements JSObject {
+  external String get name;
+  external String get message;
+}
+
+/// [body], with an error the browser throws in it as the file system's exception for
+/// [operation] on [path]: between two steps another tab, or another call, may remove or
+/// hold a file. Anything else is thrown as it is.
+Future<T> opfsTranslating<T>(
+  String path,
+  String operation,
+  Future<T> Function() body,
+) async {
+  try {
+    return await body();
+  } catch (error, stackTrace) {
+    if (!error.isA<OpfsDomException>()) rethrow;
+    final thrown = error as OpfsDomException;
+    Error.throwWithStackTrace(
+      opfsNamedException(thrown.name, thrown.message, path, operation),
+      stackTrace,
+    );
+  }
+}
+
 /// Iterate the directory handle values.
 Stream<OpfsHandle> opfsListValues(OpfsDirectoryHandle dir) async* {
   final iterator = dir.values();
@@ -190,7 +217,17 @@ Stream<Uint8List> opfsReadPieces(
   var filled = 0;
   try {
     while (left > 0) {
-      final result = await reader.read().toDart;
+      final OpfsReadResult result;
+      try {
+        result = await reader.read().toDart;
+      } catch (error, stackTrace) {
+        // Not always a `DOMException`: Chrome fails the stream of a removed file with
+        // `TypeError: network error`.
+        Error.throwWithStackTrace(
+          opfsIoException(path, 'Read failed: $error'),
+          stackTrace,
+        );
+      }
       if (result.done) break;
       var chunk = result.value!.toDart;
       while (chunk.isNotEmpty && left > 0) {
@@ -232,9 +269,13 @@ Future<Uint8List> opfsReadFileHandle(
   OpfsFileHandle handle, [
   String? path,
 ]) async {
-  final file = await handle.getFile().toDart;
-  var bytes = Uint8List(0);
   final name = path ?? handle.name;
+  final file = await opfsTranslating(
+    name,
+    'Read failed',
+    () => handle.getFile().toDart,
+  );
+  var bytes = Uint8List(0);
   await for (final piece in opfsReadPieces(
     file,
     0,

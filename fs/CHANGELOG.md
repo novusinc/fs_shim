@@ -25,6 +25,11 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
   (a few ms more) or appending to a large file through a sink (about a third longer)
 * Fixed, on memory, IndexedDB and OPFS: an error given to a sink with `addError` was also thrown unhandled when `close` was not
   called at once
+* Added: `FileSystemOpfsWeb.fileBlob(path)`, a file's `Blob` without reading its bytes
+* Changed, on memory and IndexedDB as on OPFS: `File.exists()` is false for a directory and `Directory.exists()` for a
+  file, as io (both were true for either)
+* Fixed, on OPFS: what another call or tab did between two steps surfaced as a browser error, or as "not empty" for any
+  failure to delete a directory; it is a `FileSystemException` now
 
 ## 2.8.0
 

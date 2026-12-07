@@ -382,14 +382,7 @@ OpfsFileSystemException opfsWriterException(
   'notFound' => opfsNotFoundException(path, operation),
   'notDirectory' => opfsNotADirectoryException(path, operation),
   'isDirectory' => opfsIsADirectoryException(path, operation),
-  _ => switch (name) {
-    'QuotaExceededError' => opfsNoSpaceException(path, operation),
-    'NoModificationAllowedError' => opfsBusyException(
-      path,
-      '$operation: $message',
-    ),
-    _ => opfsIoException(path, '$operation: $name: $message'),
-  },
+  _ => opfsNamedException(name, message, path, operation),
 };
 
 /// The one writer worker of a page, started at the first write.

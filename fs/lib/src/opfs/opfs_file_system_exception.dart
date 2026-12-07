@@ -95,6 +95,25 @@ OpfsFileSystemException opfsAlreadyExistsException(String path, String msg) =>
       _alreadyExistsError,
     );
 
+/// The browser's error [name] (a `DOMException`'s), thrown during [operation] on [path],
+/// as the file system's exception.
+OpfsFileSystemException opfsNamedException(
+  String name,
+  String message,
+  String path,
+  String operation,
+) => switch (name) {
+  'NotFoundError' => opfsNotFoundException(path, operation),
+  // What removing a directory that is not empty says.
+  'InvalidModificationError' => opfsNotEmptyException(path, operation),
+  'QuotaExceededError' => opfsNoSpaceException(path, operation),
+  'NoModificationAllowedError' => opfsBusyException(
+    path,
+    '$operation: $message',
+  ),
+  _ => opfsIoException(path, '$operation: $name: $message'),
+};
+
 /// OpfsFileSystemException representation.
 class OpfsFileSystemException implements fs.FileSystemException {
   OpfsFileSystemException(

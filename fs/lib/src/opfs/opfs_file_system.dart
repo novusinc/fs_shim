@@ -216,9 +216,6 @@ class FileSystemOpfsImpl extends Object
         fs.FileSystemEntityType.notFound;
   }
 
-  Future<bool> exists(String path) async =>
-      (await type(path)) != fs.FileSystemEntityType.notFound;
-
   Future<OpfsFileStat> stat(String path) async {
     final stat = OpfsFileStat();
     final segments = opfsPathSegments(path);
@@ -236,13 +233,7 @@ class FileSystemOpfsImpl extends Object
     if (type == null) {
       stat.type = fs.FileSystemEntityType.notFound;
     } else if (type == fs.FileSystemEntityType.file) {
-      final handle = await parent.getFileHandle(name).toDart;
-      final file = await handle.getFile().toDart;
-      stat.type = type;
-      stat.size = file.size;
-      stat.modified = DateTime.fromMillisecondsSinceEpoch(
-        file.lastModified.round(),
-      );
+      return fileStat(path, () => parent.getFileHandle(name).toDart);
     } else {
       stat.type = type;
       stat.size = 0;
@@ -250,7 +241,39 @@ class FileSystemOpfsImpl extends Object
     return stat;
   }
 
-  Future<void> createDirectory(String path, {bool recursive = false}) async {
+  /// What `stat` says of the file [handle] gives: not found where it has just gone.
+  @protected
+  Future<OpfsFileStat> fileStat(
+    String path,
+    Future<OpfsFileHandle> Function() handle,
+  ) async {
+    final stat = OpfsFileStat();
+    try {
+      final file = await opfsTranslating(
+        path,
+        'Stat failed',
+        () async => (await handle()).getFile().toDart,
+      );
+      stat.type = fs.FileSystemEntityType.file;
+      stat.size = file.size;
+      stat.modified = DateTime.fromMillisecondsSinceEpoch(
+        file.lastModified.round(),
+      );
+    } on fs.FileSystemException catch (e) {
+      if (e.status != fs.FileSystemException.statusNotFound) rethrow;
+      stat.type = fs.FileSystemEntityType.notFound;
+    }
+    return stat;
+  }
+
+  Future<void> createDirectory(String path, {bool recursive = false}) =>
+      opfsTranslating(
+        path,
+        'Creation failed',
+        () => _createDirectory(path, recursive),
+      );
+
+  Future<void> _createDirectory(String path, bool recursive) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       // Root always exists.
@@ -276,7 +299,14 @@ class FileSystemOpfsImpl extends Object
         .toDart;
   }
 
-  Future<void> createFile(String path, {bool recursive = false}) async {
+  Future<void> createFile(String path, {bool recursive = false}) =>
+      opfsTranslating(
+        path,
+        'Creation failed',
+        () => _createFile(path, recursive),
+      );
+
+  Future<void> _createFile(String path, bool recursive) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsIsADirectoryException(path, 'Creation failed');
@@ -304,7 +334,17 @@ class FileSystemOpfsImpl extends Object
     fs.FileSystemEntityType type,
     String path, {
     bool recursive = false,
-  }) async {
+  }) => opfsTranslating(
+    path,
+    'Deletion failed',
+    () => _delete(type, path, recursive),
+  );
+
+  Future<void> _delete(
+    fs.FileSystemEntityType type,
+    String path,
+    bool recursive,
+  ) async {
     final segments = opfsPathSegments(path);
     if (segments.isEmpty) {
       throw opfsNotFoundException(path, 'Deletion failed');
@@ -331,22 +371,25 @@ class FileSystemOpfsImpl extends Object
         throw opfsNotEmptyException(path, 'Deletion failed');
       }
     }
-    try {
-      Future<void> remove() => parent
-          .removeEntry(name, OpfsRemoveOptions(recursive: recursive))
-          .toDart;
-      await (actual == fs.FileSystemEntityType.directory
-          ? remove()
-          : _holding(segments, remove));
-    } catch (e) {
-      if (actual == fs.FileSystemEntityType.directory) {
-        throw opfsNotEmptyException(path, 'Deletion failed');
-      }
-      rethrow;
-    }
+    Future<void> remove() => parent
+        .removeEntry(name, OpfsRemoveOptions(recursive: recursive))
+        .toDart;
+    await (actual == fs.FileSystemEntityType.directory
+        ? remove()
+        : _holding(segments, remove));
   }
 
   Future<void> rename(
+    fs.FileSystemEntityType type,
+    String path,
+    String newPath,
+  ) => opfsTranslating(
+    path,
+    'Rename failed',
+    () => _rename(type, path, newPath),
+  );
+
+  Future<void> _rename(
     fs.FileSystemEntityType type,
     String path,
     String newPath,
@@ -469,7 +512,10 @@ class FileSystemOpfsImpl extends Object
     }
   }
 
-  Future<void> copyFile(fs.File file, String newPath) async {
+  Future<void> copyFile(fs.File file, String newPath) =>
+      opfsTranslating(file.path, 'Copy failed', () => _copyFile(file, newPath));
+
+  Future<void> _copyFile(fs.File file, String newPath) async {
     final segments = opfsPathSegments(file.path);
     final newSegments = opfsPathSegments(newPath);
     final base = await workerBase;
@@ -538,7 +584,17 @@ class FileSystemOpfsImpl extends Object
     if (actual == null) {
       throw opfsNotFoundException(path, 'Read failed');
     }
-    return parent.getFileHandle(name).toDart;
+    return opfsTranslating(
+      path,
+      'Read failed',
+      () => parent.getFileHandle(name).toDart,
+    );
+  }
+
+  @override
+  Future<Object> fileBlob(String path) async {
+    final handle = await existingFileHandle(path);
+    return opfsTranslating(path, 'Read failed', () => handle.getFile().toDart);
   }
 
   /// Read all the bytes of an existing file.
@@ -618,7 +674,11 @@ class FileSystemOpfsImpl extends Object
 
   Stream<Uint8List> openRead(fs.File file, int? start, int? end) async* {
     final handle = await existingFileHandle(file.path);
-    final blob = await handle.getFile().toDart;
+    final blob = await opfsTranslating(
+      file.path,
+      'Read failed',
+      () => handle.getFile().toDart,
+    );
     var from = 0;
     var to = blob.size;
     if (start != null || end != null) {
@@ -673,7 +733,11 @@ class FileSystemOpfsImpl extends Object
       try {
         final segments = opfsPathSegments(path);
         final handle = await _navigateOrThrow(segments, path, 'List failed');
-        await listInto(path, handle);
+        await opfsTranslating(
+          path,
+          'List failed',
+          () => listInto(path, handle),
+        );
       } catch (e) {
         controller.addError(e);
       } finally {

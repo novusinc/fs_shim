@@ -219,6 +219,9 @@ Writing is done in a dedicated worker of the library's, which needs:
 - Safari 15.2 or later (before Safari 15.4, writers of one file take turns
   within a page only).
 
+For what takes a browser `Blob` (an upload, `URL.createObjectURL`), a file gives
+its own without being read: `await fs.fileBlob(path)`.
+
 When to use OPFS instead of `fileSystemWeb`:
 
 - OPFS uses the browser's native file storage, well suited for large files
