@@ -33,6 +33,9 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
   failure to delete a directory; it is a `FileSystemException` now. A rename of a file that another one has just taken is
   "not found" in Safari too, which reports it as an unknown error
 
+* Changed, on io: `exists`, `stat`, `type`, `isFile`, `isDirectory` and `isLink` use `dart:io`'s asynchronous calls. The
+  synchronous ones blocked the calling isolate, and a loop of them never gave the event loop a turn: 15 to 19 ms for
+  5,000 `stat`s or `exists` on a Mac. The loop now takes what `dart:io` does (about 80 ms, with the isolate free)
 * Changed, on OPFS as WebAssembly: what a read gives stays in JavaScript memory, so bytes that are only passed on are no
   longer copied into Dart memory and back. Code that reads them one by one should copy a piece first
 
