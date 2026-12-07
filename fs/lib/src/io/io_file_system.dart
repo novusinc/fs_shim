@@ -1,4 +1,7 @@
 // ignore_for_file: public_member_api_docs
+// The synchronous calls the lint prefers are faster, and block the calling isolate for
+// as long as a loop of them lasts: on a device that is the UI thread.
+// ignore_for_file: avoid_slow_async_io
 
 library;
 
@@ -24,7 +27,7 @@ class FileSystemIoImpl extends Object
     String path, {
     bool followLinks = true,
   }) async => wrapIoFileSystemEntityTypeImpl(
-    io.FileSystemEntity.typeSync(path, followLinks: followLinks),
+    await io.FileSystemEntity.type(path, followLinks: followLinks),
   );
 
   @override
@@ -63,16 +66,14 @@ class FileSystemIoImpl extends Object
   Context get path => context;
 
   @override
-  Future<bool> isLink(String path) =>
-      Future.value(io.FileSystemEntity.isLinkSync(path));
+  Future<bool> isLink(String path) => io.FileSystemEntity.isLink(path);
 
   @override
-  Future<bool> isFile(String path) =>
-      Future.value(io.FileSystemEntity.isFileSync(path));
+  Future<bool> isFile(String path) => io.FileSystemEntity.isFile(path);
 
   @override
   Future<bool> isDirectory(String path) =>
-      Future.value(io.FileSystemEntity.isDirectorySync(path));
+      io.FileSystemEntity.isDirectory(path);
 
   @override
   bool get supportsRandomAccess => true;

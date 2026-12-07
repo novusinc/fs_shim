@@ -1,4 +1,7 @@
 // ignore_for_file: public_member_api_docs
+// The synchronous calls the lint prefers are faster, and block the calling isolate for
+// as long as a loop of them lasts: on a device that is the UI thread.
+// ignore_for_file: avoid_slow_async_io
 
 library;
 
@@ -33,8 +36,7 @@ abstract class FileSystemEntityIoImpl
   DirectoryIoImpl get parent => DirectoryIoImpl.io(ioFileSystemEntity!.parent);
 
   @override
-  Future<bool> exists() async =>
-      ioWrapCallSync(() => ioFileSystemEntity!.existsSync());
+  Future<bool> exists() => ioWrap(ioFileSystemEntity!.exists());
 
   @override
   Future<FileSystemEntity> delete({bool recursive = false}) //
@@ -45,5 +47,5 @@ abstract class FileSystemEntityIoImpl
 
   @override
   Future<FileStat> stat() async =>
-      FileStatImpl.io(ioWrapCallSync(() => ioFileSystemEntity!.statSync()));
+      FileStatImpl.io(await ioWrap(ioFileSystemEntity!.stat()));
 }
