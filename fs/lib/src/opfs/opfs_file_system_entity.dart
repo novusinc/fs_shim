@@ -33,7 +33,7 @@ abstract class OpfsFileSystemEntity implements fs.FileSystemEntity {
       _fs.delete(type, path, recursive: recursive).then((_) => this);
 
   @override
-  Future<bool> exists() => _fs.exists(path);
+  Future<bool> exists() async => await _fs.type(path) == type;
 
   @override
   Future<FileStat> stat() => _fs.stat(path);

@@ -33,7 +33,8 @@ abstract class IdbFileSystemEntity implements fs.FileSystemEntity {
 
   @override
   Future<bool> exists() {
-    return _fs.exists(path);
+    // Of this entity's kind, a link followed, as dart:io.
+    return _fs.stat(path).then((stat) => stat.type == type);
   }
 
   @override

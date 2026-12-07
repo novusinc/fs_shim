@@ -46,6 +46,11 @@ class IdbLink extends IdbFileSystemEntity with LinkMixin implements fs.Link {
     return _fs.copyFile(path, newPath).then((_) => new IdbFile(_fs, newPath));
   }
 */
+  /// The link itself, whether or not its target exists.
+  @override
+  Future<bool> exists() async =>
+      await _fs.type(path, followLinks: false) == fs.FileSystemEntityType.link;
+
   @override
   Future<String> target() => _fs.linkTarget(path);
 

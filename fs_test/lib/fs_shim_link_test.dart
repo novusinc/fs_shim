@@ -404,6 +404,19 @@ void defineTests(FileSystemTestContext ctx) {
         }
       });
 
+      test('exists_follows_to_the_targets_kind', () async {
+        if (!fs.supportsFileLink) return;
+        final dir = await ctx.prepare();
+        final file = await fs.file(p.join(dir.path, 'file')).create();
+        final link = await fs.link(p.join(dir.path, 'link')).create(file.path);
+        expect(await fs.file(link.path).exists(), isTrue);
+        expect(await fs.directory(link.path).exists(), isFalse);
+        await file.delete();
+        // The link stays when its target goes.
+        expect(await fs.file(link.path).exists(), isFalse);
+        expect(await link.exists(), isTrue);
+      });
+
       test('file_follow_links', () async {
         if (fs.supportsFileLink) {
           final directory = await ctx.prepare();
