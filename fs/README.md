@@ -222,6 +222,11 @@ Writing is done in a dedicated worker of the library's, which needs:
 For what takes a browser `Blob` (an upload, `URL.createObjectURL`), a file gives
 its own without being read: `await fs.fileBlob(path)`.
 
+**In a WebAssembly build, the bytes a read gives are in JavaScript memory.**
+Passing them on (to a file, a request) costs nothing extra, but Dart code that
+reads them one by one crosses to JavaScript for each: copy a piece first
+(`Uint8List.fromList(piece)`) before hashing or parsing it.
+
 When to use OPFS instead of `fileSystemWeb`:
 
 - OPFS uses the browser's native file storage, well suited for large files

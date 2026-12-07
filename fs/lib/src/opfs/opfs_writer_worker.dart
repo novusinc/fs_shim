@@ -100,10 +100,16 @@ async function sweep(folder, base) {
   }
 }
 
-// Holds the lock [key] until what is returned is called.
+// Holds the lock [key] until what is returned is called, which resolves once the browser
+// has let it go.
 function keep(key) {
-  if (!navigator.locks) return Promise.resolve(() => {});
-  return new Promise((held) => navigator.locks.request(key, () => new Promise(held)));
+  if (!navigator.locks) return Promise.resolve(() => Promise.resolve());
+  return new Promise((held) => {
+    const released = navigator.locks.request(key, () => new Promise((release) => held(() => {
+      release();
+      return released;
+    })));
+  });
 }
 
 // A handle closed, or one that can be put aside: whoever waits for a handle looks again.
@@ -208,16 +214,18 @@ async function finish(temporary) {
   if (temporary.access) await closeHandle(temporary);
 }
 
-// Lets go of the lock of a streamed file, once it is in its place or gone.
-function done(temporary) {
-  temporary.letGo?.();
+// Lets go of the lock of a streamed file, once it is in its place or gone. Waited for, so
+// that the lock is free when the page is told.
+async function done(temporary) {
+  const letGo = temporary.letGo;
   temporary.letGo = null;
+  await letGo?.();
 }
 
 async function discard(temporary) {
   try { await finish(temporary); } catch (_) {}
   try { await temporary.folder.removeEntry(temporary.name); } catch (_) {}
-  done(temporary);
+  await done(temporary);
 }
 
 // Puts the closed temporary file in the target's place, or adds it to the target's end.
@@ -300,7 +308,7 @@ const operations = {
     try {
       await finish(temporary);
       await commit(m.base, temporary, m.path, m.append);
-      done(temporary);
+      await done(temporary);
     } catch (error) {
       await discard(temporary);
       throw error;
