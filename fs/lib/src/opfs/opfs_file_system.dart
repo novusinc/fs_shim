@@ -768,7 +768,8 @@ class FileSystemOpfsImpl extends Object
 /// waits only then. Outside the origin private file system the content is kept until close.
 @visibleForTesting
 /// OpfsWriteStreamSink representation.
-class OpfsWriteStreamSink extends MemorySink {
+class OpfsWriteStreamSink extends MemorySink
+    implements fs.PositionalFileStreamSink {
   /// Write sink for [file] in [mode].
   OpfsWriteStreamSink(this._fs, this._file, this._mode);
 
@@ -921,6 +922,65 @@ class OpfsWriteStreamSink extends MemorySink {
     while (_busy && _full) {
       await _writes;
     }
+  }
+
+  /// Writes [data] at [position] of the temporary file, in the worker, after all that was added before it:
+  /// the worker's handle writes at any position. It is as busy as the pump, and takes its turn.
+  @override
+  Future<void> writeAt(int position, List<int> data) async {
+    RangeError.checkNotNegative(position, 'position');
+    if (_closed != null) throw StateError('The sink is closed');
+    // Nothing is written, and the sink is not failed, where there is no worker to write in.
+    final base = _base ??= await _fs.workerBase;
+    if (base == null) {
+      throw UnsupportedError(
+        'Writing at a position needs the writer worker, and this folder is written by the page',
+      );
+    }
+    // After the pump, which may have started while the worker was looked for.
+    while (_busy) {
+      await _writes;
+    }
+    if (_closed != null) throw StateError('The sink is closed');
+    if (_failure case (final error, final stackTrace)) {
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+    // Handed over to the worker, which takes the buffer: it must be this one's own.
+    final bytes = Uint8List.fromList(data);
+    _busy = true;
+    final write = _writeAt(base, position, bytes);
+    _writes = write
+        .then<void>(
+          (_) {},
+          onError: (Object e, StackTrace s) {
+            _failure = (e, s);
+            _discard();
+          },
+        )
+        .whenComplete(() {
+          _busy = false;
+          _pump();
+        });
+    await write;
+  }
+
+  Future<void> _writeAt(
+    List<String> base,
+    int position,
+    Uint8List bytes,
+  ) async {
+    final writer = _writer ??= await OpfsWriterWorker.instance.open(
+      base,
+      _file.path,
+    );
+    // What was added first is in the file first, so `add` goes after the furthest byte written.
+    await _handOver(writer);
+    await OpfsWriterWorker.instance.writeAt(
+      writer,
+      bytes,
+      position,
+      _file.path,
+    );
   }
 
   @override

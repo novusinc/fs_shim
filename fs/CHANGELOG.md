@@ -10,6 +10,10 @@ OPFS (`fileSystemOpfsWeb`) writes through a dedicated worker and no longer holds
   and a longer one in 1 MiB pieces. `copy`, append and `rename` hold no file in memory
 * The worker keeps at most 64 files' synchronous access handles open (Safari allows about 250), putting aside those of
   streams between two pieces, so any number of files can be written at once
+* `openWrite()` of an OPFS file returns a `PositionalFileStreamSink`: `writeAt(position, bytes)` puts bytes anywhere in the
+  temporary file (the worker's handle writes at a position), for a writer that learns a part of the file only at the end (an
+  MP4 whose index goes first). `add` still writes after the furthest byte written; the file is whole only when closed. One call at a
+  time; `UnsupportedError`, with nothing written, where the page does the writing (no worker)
 * `createWritable` is not used in the origin private file system: Safari keeps a copy on disk of every file written with it.
   Writing works from Safari 15.2 (26 before)
 * Needs a dedicated worker started from a `blob:` URL: writing fails in a service worker, or under a content security policy
