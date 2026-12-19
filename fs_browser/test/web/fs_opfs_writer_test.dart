@@ -209,6 +209,82 @@ void main() {
       }
     });
 
+    test('at a position puts bytes there, and is whole only when closed', () async {
+      // What an MP4 writer does when the index goes first: a header, a space left for the index,
+      // the data after it, then back into the space, and back to a size in the header.
+      final target = file('a');
+      await target.writeAsString('old');
+      final head = filled(28, 1);
+      final space = filled(1000, 2);
+      final data = pattern(3 * _mib, 5);
+      final sink = target.openWrite() as PositionalFileStreamSink;
+
+      await sink.writeAt(0, head);
+      await sink.writeAt(head.length, space);
+      var at = head.length + space.length;
+      for (var from = 0; from < data.length; from += _mib) {
+        await sink.writeAt(
+          at + from,
+          Uint8List.sublistView(data, from, from + _mib),
+        );
+      }
+      final index = filled(400, 7);
+      final size = filled(8, 9);
+      await sink.writeAt(head.length, index);
+      await sink.writeAt(20, size);
+      expect(await target.readAsString(), 'old', reason: 'not yet there');
+      await sink.close();
+
+      final expected = joined([head, space, data]);
+      expected.setRange(head.length, head.length + index.length, index);
+      expected.setRange(20, 28, size);
+      expect(firstDifference(await target.readAsBytes(), expected), -1);
+      expect(await temporaryFiles(fs), isEmpty);
+    });
+
+    test('with add: an add goes after the furthest byte written', () async {
+      final target = file('a');
+      final sink = target.openWrite() as PositionalFileStreamSink;
+
+      sink.add([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      await sink.writeAt(2, [90, 91]);
+      sink.add([11, 12]);
+      await sink.writeAt(20, [40, 41]);
+      sink.add([42]);
+      await sink.close();
+
+      expect(await target.readAsBytes(), [
+        1, 2, 90, 91, 5, 6, 7, 8, 9, 10, 11, 12, //
+        ...List.filled(8, 0), 40, 41, 42,
+      ]);
+    });
+
+    test('that fails, or comes after the sink is closed, says so', () async {
+      final target = file('a');
+      final sink = target.openWrite() as PositionalFileStreamSink;
+      await sink.writeAt(0, [1, 2, 3]);
+      await sink.close();
+
+      await expectLater(sink.writeAt(0, [9]), throwsStateError);
+      await expectLater(
+        (target.openWrite() as PositionalFileStreamSink).writeAt(-1, [1]),
+        throwsRangeError,
+      );
+      expect(await target.readAsBytes(), [1, 2, 3]);
+    });
+
+    test(
+      'where the page writes (no worker) is unsupported, before anything is written',
+      () async {
+        final page = _PageFileSystem();
+        final target = page.file(page.path.join(dir.path, 'p'));
+        final sink = target.openWrite() as PositionalFileStreamSink;
+
+        await expectLater(sink.writeAt(0, [1, 2, 3]), throwsUnsupportedError);
+        await sink.close();
+      },
+    );
+
     test('may reuse a buffer it added', () async {
       final target = file('a');
       final buffer = Uint8List.fromList([1, 2, 3]);

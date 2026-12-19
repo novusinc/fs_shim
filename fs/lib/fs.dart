@@ -35,7 +35,8 @@ export 'src/common/fs_file_system_entity_parent.dart'
 
 /// File system sandboxing
 export 'src/common/fs_sandbox.dart' show FsShimSandboxedFileSystem;
-export 'src/file_stream_sink.dart' show FileStreamSink;
+export 'src/file_stream_sink.dart'
+    show FileStreamSink, PositionalFileStreamSink;
 export 'src/random_access_file.dart' show RandomAccessFile;
 
 /// A reference to an entity on the file system, such as a file or directory.

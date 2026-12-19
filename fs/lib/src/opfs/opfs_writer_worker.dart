@@ -183,14 +183,20 @@ async function openTemporary(base) {
   return temporary;
 }
 
-function writeAll(temporary, bytes) {
+// Writes [bytes] at [at] of the file; the file is as long as the furthest byte written, and `temporary.at`
+// is where an append goes: after it.
+function writeAllAt(temporary, bytes, at) {
   let done = 0;
   while (done < bytes.length) {
-    const wrote = temporary.access.write(done ? bytes.subarray(done) : bytes, { at: temporary.at + done });
+    const wrote = temporary.access.write(done ? bytes.subarray(done) : bytes, { at: at + done });
     if (!(wrote > 0)) throw new DOMException('Nothing more could be written', 'QuotaExceededError');
     done += wrote;
   }
-  temporary.at += bytes.length;
+  temporary.at = Math.max(temporary.at, at + bytes.length);
+}
+
+function writeAll(temporary, bytes) {
+  writeAllAt(temporary, bytes, temporary.at);
 }
 
 // Adds the whole of [file], read through its stream so it is one content however it changes.
@@ -278,6 +284,14 @@ async function writePiece(id, bytes) {
   finally { rest(temporary); }
 }
 
+// Puts a piece at a position of a streamed file.
+async function writePieceAt(id, bytes, at) {
+  const temporary = writerOf(id);
+  await wake(temporary);
+  try { writeAllAt(temporary, bytes, at); }
+  finally { rest(temporary); }
+}
+
 const operations = {
   put: (m) => whole(m.base, m.path, m.append, (t) => writeAll(t, new Uint8Array(m.data))),
   async copy(m) {
@@ -297,6 +311,7 @@ const operations = {
     return temporary.name;
   },
   write: (m) => writePiece(m.writer, new Uint8Array(m.data)),
+  writeAt: (m) => writePieceAt(m.writer, new Uint8Array(m.data), m.at),
   // The first `length` bytes of a buffer, which goes back to the page.
   async writeBuffer(m) {
     await writePiece(m.writer, new Uint8Array(m.data, 0, m.length));
@@ -555,6 +570,13 @@ class OpfsWriterWorker {
     {'writer': writer.toJS},
     _bufferOf(data),
   );
+
+  /// Puts [data], handed over, at [at] of [writer]'s file.
+  Future<void> writeAt(String writer, Uint8List data, int at, String path) =>
+      _call('writeAt', path, 'Write failed', {
+        'writer': writer.toJS,
+        'at': at.toJS,
+      }, _bufferOf(data));
 
   /// Adds the first [length] bytes of [buffer] to [writer]'s file; returns the buffer,
   /// handed back.
